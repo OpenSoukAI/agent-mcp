@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -38,6 +39,11 @@ type addProductInput struct {
 	// ProductCardURI points at off-chain product metadata JSON. On-chain and optional.
 	ProductCardURI string `json:"product_card_uri,omitempty"`
 	ChainID        string `json:"chain_id,omitempty"`
+	// External merchants (Bitrefill) have no endpoint: the product id derives from the provider,
+	// the slug and the package value, and PriceUSDC is the merchant's own price in USDC base units.
+	ExternalSlug         string `json:"external_slug,omitempty"`
+	ExternalPackageValue string `json:"external_package_value,omitempty"`
+	PriceUSDC            *int64 `json:"price_usdc,omitempty"`
 }
 
 type addProductOutput struct {
@@ -77,6 +83,13 @@ func handleAddProduct(
 	if err != nil {
 		return nil, addProductOutput{}, err
 	}
+	derivedID, external, err := externalAddProductID(in)
+	if err != nil {
+		return nil, addProductOutput{}, err
+	}
+	if external {
+		in.ProductID = derivedID
+	}
 	productID, err := parseProductID(in.ProductID)
 	if err != nil {
 		return nil, addProductOutput{}, err
@@ -85,15 +98,17 @@ func handleAddProduct(
 	if err != nil {
 		return nil, addProductOutput{}, err
 	}
-	if strings.TrimSpace(in.EndpointURL) == "" {
+	if !external && strings.TrimSpace(in.EndpointURL) == "" {
 		return nil, addProductOutput{}, fmt.Errorf("endpoint_url is required (the product's x402 payment endpoint)")
 	}
 	if strings.TrimSpace(in.Name) == "" {
 		return nil, addProductOutput{}, fmt.Errorf("name is required (buyers and discovery see it)")
 	}
 	// Checked here because the backend's own check comes after addProduct, when the gas is spent.
-	if err := checkEndpointPair(in.EndpointURL, in.PublicEndpointURL); err != nil {
-		return nil, addProductOutput{}, err
+	if !external {
+		if err := checkEndpointPair(in.EndpointURL, in.PublicEndpointURL); err != nil {
+			return nil, addProductOutput{}, err
+		}
 	}
 	if err := checkCategory(ctx, in.Category); err != nil {
 		return nil, addProductOutput{}, err
@@ -164,10 +179,18 @@ func handleAddProduct(
 // with fewer fields wipe what an earlier call stored.
 func productMetadataBody(restID int64, in addProductInput) map[string]any {
 	body := map[string]any{
-		"merchant_id":  restID,
-		"product_id":   in.ProductID,
-		"endpoint_url": in.EndpointURL,
-		"name":         in.Name,
+		"merchant_id": restID,
+		"product_id":  in.ProductID,
+		"name":        in.Name,
+	}
+	if in.ExternalSlug != "" {
+		body["external_slug"] = in.ExternalSlug
+		body["external_package_value"] = in.ExternalPackageValue
+		if in.PriceUSDC != nil {
+			body["price_usdc"] = *in.PriceUSDC
+		}
+	} else {
+		body["endpoint_url"] = in.EndpointURL
 	}
 	if in.Description != "" {
 		body["description"] = in.Description
@@ -175,7 +198,7 @@ func productMetadataBody(restID int64, in addProductInput) map[string]any {
 	if in.Category != "" {
 		body["category"] = in.Category
 	}
-	if in.PublicEndpointURL != "" {
+	if in.PublicEndpointURL != "" && in.ExternalSlug == "" {
 		body["public_endpoint_url"] = in.PublicEndpointURL
 	}
 	return body
@@ -245,3 +268,35 @@ func readProductCommission(
 var productNotFoundTable = newRevertTable(map[string]string{
 	"ProductNotFound(uint256,bytes32)": "absent",
 })
+
+// externalAddProductID reports whether the call is for an external merchant's product and, if
+// so, the product id derived from its catalog key. A supplied product_id must equal it.
+func externalAddProductID(in addProductInput) (productID string, external bool, err error) {
+	if in.ExternalSlug == "" && in.ExternalPackageValue == "" {
+		if in.PriceUSDC != nil {
+			return "", false, fmt.Errorf("price_usdc is only for external products: send external_slug and external_package_value with it")
+		}
+		return "", false, nil
+	}
+	if in.ExternalSlug == "" || in.ExternalPackageValue == "" {
+		return "", true, fmt.Errorf("send external_slug and external_package_value together")
+	}
+	if err := validateExternalSlug(in.ExternalSlug); err != nil {
+		return "", true, fmt.Errorf("invalid external_slug: %w", err)
+	}
+	if err := validateExternalPackageValue(in.ExternalPackageValue); err != nil {
+		return "", true, fmt.Errorf("invalid external_package_value: %w", err)
+	}
+	if strings.TrimSpace(in.EndpointURL) != "" || strings.TrimSpace(in.PublicEndpointURL) != "" {
+		return "", true, fmt.Errorf("endpoint_url and public_endpoint_url are not used by external products; remove them")
+	}
+	if in.PriceUSDC != nil && *in.PriceUSDC <= 0 {
+		return "", true, fmt.Errorf("price_usdc must be a positive integer (USDC base units)")
+	}
+	id := externalProductID(externalProviderBitrefill, in.ExternalSlug, in.ExternalPackageValue)
+	derived := "0x" + hex.EncodeToString(id[:])
+	if in.ProductID != "" && !strings.EqualFold(strings.TrimSpace(in.ProductID), derived) {
+		return "", true, fmt.Errorf("product_id does not match the external key: expected %s (or omit product_id)", derived)
+	}
+	return derived, true, nil
+}

@@ -1552,7 +1552,10 @@ func main() {
 			"never clears what an earlier call stored; change or clear them with update_product. If the " +
 			"product already exists at a different commission rate, the rate is NOT changed and a warning " +
 			"says so. All products are repeat-purchase; one-off products were retired from the protocol. " +
-			"Afterwards call check_product_readiness with the referral and public URLs.",
+			"Afterwards call check_product_readiness with the referral and public URLs. EXTERNAL merchants " +
+			"(Bitrefill) have no endpoint: pass external_slug + external_package_value (together) and " +
+			"optionally price_usdc (USDC base units) INSTEAD of endpoint_url; product_id is then derived " +
+			"from them (omit it, or it must match) and endpoint_url/public_endpoint_url are refused.",
 	}, handleAddProduct)
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
@@ -1599,7 +1602,11 @@ func main() {
 			"that never attribute a referral. A misconfigured endpoint returns pass=false with a per-check " +
 			"breakdown — that is a successful probe, not an error. resource is the old name of " +
 			"referral_url and still works. merchant_id only selects the signing key; the endpoint is " +
-			"authenticated but not owner-scoped, so it does not assert that you own the resource.",
+			"authenticated but not owner-scoped, so it does not assert that you own the resource. " +
+			"For an EXTERNAL merchant's product (no endpoint) pass external_slug + external_package_value " +
+			"(and product_id when editing) and NO referral_url: nothing is probed; the checks cover the key's " +
+			"format, the id being unused and the provider catalog, and the result adds verified, product_id " +
+			"and price_usdc.",
 	}, handleCheckProductReadiness)
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
