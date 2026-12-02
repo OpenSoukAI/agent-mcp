@@ -310,7 +310,11 @@ explicitly confirmed — you execute them; you never invent them. Poll and run t
        mock a custom-error selector), which is why the signer normalises both into that one prefix.
        A Bitrefill (external) link never emits `already_paid:`: a retry with the same
        `idempotency_key` resumes the recorded purchase and returns a `warning` saying nothing was
-       paid again. Treat that result as the purchase; do not pay again.
+       paid again. Treat that result as the purchase; do not pay again. If instead it errors with
+       `the earlier attempt with this idempotency_key paid nothing and expired`, retry once with
+       `idempotency_key` = `<intent_id>-2`; if that also fails, `mark_intent_skipped` with the reason.
+       `get_bitrefill_order` may return `payment_status` `not_paid`: nothing was paid and nothing will
+       be delivered.
 
      On success, subtract `max_amount` from your running `remaining_budget`.
    - **`publish_review`** — the payload's `content_json` is the owner's draft and holds only what the

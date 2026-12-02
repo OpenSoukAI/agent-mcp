@@ -64,6 +64,11 @@ claude mcp list
 
 Origins are `scheme://host` with no path. If the code is still pending, call `get_bitrefill_order`.
 
+Purchase reports wait in an outbox next to the response directory (`~/.config/opensouk/outbox`). A signer
+reports only the entries it recorded itself (same chain, facilitator and SplitRouter). A second signer on the
+same chain, such as a mainnet-test signer next to prod, must set its own `FACILITATOR_ORIGIN`. Set
+`SIGNER_RESPONSE_DIR` too if it should keep a separate outbox.
+
 ### Custom MCP URL
 
 By default the setup script points to `http://localhost:8081/mcp` (local backend).
