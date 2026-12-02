@@ -1,0 +1,20 @@
+{
+ "invoice_id": "75b1204f-8b36-42bf-a84b-2296d03195e0",
+ "price_usdc": "5250000",
+ "price_usd": 5.25,
+ "price_satoshi": 8835,
+ "networks": [
+  "eip155:8453",
+  "eip155:42161",
+  "eip155:137",
+  "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+  "lnbtc:000000000019d6689c085ae165831e93"
+ ],
+ "expires_in_minutes": 30,
+ "next_step": {
+  "url": "https://api.bitrefill.com/x402/invoice/pay",
+  "body": {
+   "invoice_id": "75b1204f-8b36-42bf-a84b-2296d03195e0"
+  }
+ }
+}
