@@ -157,12 +157,22 @@ func chargeTypedData(payer common.Address, paymentRef [32]byte, buyerAgentID *bi
 }
 
 func erc3009ReceiveTypedData(auth evm.ExactEIP3009Authorization, chainID *big.Int, tokenAddr, tokenName, tokenVersion string) (apitypes.TypedData, error) {
+	return erc3009TypedData(erc3009ReceiveAuthorizationType, auth, chainID, tokenAddr, tokenName, tokenVersion)
+}
+
+// erc3009TransferTypedData is the TransferWithAuthorization form the x402 "exact" scheme signs;
+// its fields match the Receive form, only the primary type differs.
+func erc3009TransferTypedData(auth evm.ExactEIP3009Authorization, chainID *big.Int, tokenAddr, tokenName, tokenVersion string) (apitypes.TypedData, error) {
+	return erc3009TypedData("TransferWithAuthorization", auth, chainID, tokenAddr, tokenName, tokenVersion)
+}
+
+func erc3009TypedData(primary string, auth evm.ExactEIP3009Authorization, chainID *big.Int, tokenAddr, tokenName, tokenVersion string) (apitypes.TypedData, error) {
 	f, err := fieldsOf(
 		func() (tdField, error) { return tdField{"from", "address", common.HexToAddress(auth.From).Hex()}, nil },
 		func() (tdField, error) { return tdField{"to", "address", common.HexToAddress(auth.To).Hex()}, nil },
 		dec("value", auth.Value), dec("validAfter", auth.ValidAfter), dec("validBefore", auth.ValidBefore),
 		b32("nonce", auth.Nonce))
-	return typedData(erc3009ReceiveAuthorizationType, tokenName, tokenVersion, chainID, tokenAddr, f), err
+	return typedData(primary, tokenName, tokenVersion, chainID, tokenAddr, f), err
 }
 
 // signTyped signs td only if its EIP-712 hash equals want, the digest the hand-rolled encoder

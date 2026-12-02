@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net/http"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -92,6 +93,10 @@ type checkProductReadinessInput struct {
 	ReferralURL string `json:"referral_url,omitempty"` // the product's referral x402 endpoint
 	Resource    string `json:"resource,omitempty"`     // the original name of referral_url
 	PublicURL   string `json:"public_url,omitempty"`   // the merchant's public endpoint, optional
+	// An external merchant's product is checked by its catalog key, not by probing a URL.
+	ProductID            string `json:"product_id,omitempty"`
+	ExternalSlug         string `json:"external_slug,omitempty"`
+	ExternalPackageValue string `json:"external_package_value,omitempty"`
 }
 
 type readinessCheckResult struct {
@@ -142,6 +147,10 @@ type checkProductReadinessOutput struct {
 	PriceComparison *readinessComparison   `json:"price_comparison,omitempty"`
 	// ControlsEndpoint is absent from a backend older than readiness v2.
 	ControlsEndpoint *readinessControl `json:"controls_endpoint,omitempty"`
+	// Set only for an external merchant's product.
+	Verified  *bool  `json:"verified,omitempty"`
+	ProductID string `json:"product_id,omitempty"`
+	PriceUSDC *int64 `json:"price_usdc,omitempty"`
 }
 
 func handleCheckProductReadiness(
@@ -152,6 +161,9 @@ func handleCheckProductReadiness(
 	merchantID, err := parseMerchantID(in.MerchantID)
 	if err != nil {
 		return nil, checkProductReadinessOutput{}, err
+	}
+	if in.ExternalSlug != "" || in.ExternalPackageValue != "" {
+		return checkExternalReadiness(ctx, merchantID, in)
 	}
 	referral := in.ReferralURL
 	if referral == "" {
@@ -185,6 +197,44 @@ func handleCheckProductReadiness(
 	}
 	out.ReferralURL, out.Resource = referral, referral
 	out.PublicURL = in.PublicURL
+	return nil, out, nil
+}
+
+func checkExternalReadiness(
+	ctx context.Context,
+	merchantID *big.Int,
+	in checkProductReadinessInput,
+) (*sdkmcp.CallToolResult, checkProductReadinessOutput, error) {
+	if in.ExternalSlug == "" || in.ExternalPackageValue == "" {
+		return nil, checkProductReadinessOutput{}, fmt.Errorf("send external_slug and external_package_value together")
+	}
+	if in.ReferralURL != "" || in.Resource != "" || in.PublicURL != "" {
+		return nil, checkProductReadinessOutput{}, fmt.Errorf("an external product has no endpoint to probe: send external_slug and external_package_value, not referral_url, resource or public_url")
+	}
+	restID, err := merchantIDForREST(merchantID)
+	if err != nil {
+		return nil, checkProductReadinessOutput{}, err
+	}
+	// merchant_id is sent here only: it is what makes the backend read the merchant's mode.
+	req := map[string]any{
+		"merchant_id":            restID,
+		"external_slug":          in.ExternalSlug,
+		"external_package_value": in.ExternalPackageValue,
+	}
+	if in.ProductID != "" {
+		req["product_id"] = in.ProductID
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, checkProductReadinessOutput{}, fmt.Errorf("encode request: %w", err)
+	}
+	var out checkProductReadinessOutput
+	if err := callAuthedInto(ctx, "check_product_readiness", http.MethodPost,
+		"/v1/merchant/product/readiness", body, merchantID, map[int]string{
+			http.StatusBadRequest: "the backend rejected the external key, or this merchant is not an external-mode merchant; the message above names which",
+		}, &out); err != nil {
+		return nil, checkProductReadinessOutput{}, err
+	}
 	return nil, out, nil
 }
 

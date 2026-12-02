@@ -188,6 +188,29 @@ func attestationOrigin(chainID int64) (string, error) {
 	return v, nil
 }
 
+// defaultFacilitatorOrigin is where purchase reports (POST /external/purchase) go per chain.
+var defaultFacilitatorOrigin = map[int64]string{
+	8453:  "https://facilitator.opensouk.ai",
+	84532: "https://facilitator.sysdev.wtf",
+}
+
+// facilitatorOrigin is the origin the signer reports external purchases to.
+func facilitatorOrigin(chainID int64) (string, error) {
+	v := strings.TrimRight(strings.TrimSpace(os.Getenv("FACILITATOR_ORIGIN")), "/")
+	if v == "" {
+		d, ok := defaultFacilitatorOrigin[chainID]
+		if !ok {
+			return "", fmt.Errorf("chain %d has no built-in facilitator origin: set FACILITATOR_ORIGIN to the OpenSouk facilitator origin (scheme://host)", chainID)
+		}
+		return d, nil
+	}
+	u, err := url.Parse(v)
+	if err != nil || u.Scheme == "" || u.Host == "" || u.Path != "" {
+		return "", fmt.Errorf("FACILITATOR_ORIGIN %q: want scheme://host with no path", v)
+	}
+	return v, nil
+}
+
 // warnAddressOverrides says, once at boot, which contract addresses are being overridden on a
 // chain this build already knows. An override on a known chain is almost always a stale value.
 func warnAddressOverrides(chainID int64, w io.Writer) {

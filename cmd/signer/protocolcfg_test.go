@@ -330,3 +330,25 @@ func TestParAddressFor_MainnetWithoutOverride(t *testing.T) {
 		t.Fatalf("parAddressFor(8453) = %s, want %s", got.Hex(), want.Hex())
 	}
 }
+
+func TestFacilitatorOrigin(t *testing.T) {
+	t.Setenv("FACILITATOR_ORIGIN", "")
+	for chain, want := range map[int64]string{8453: "https://facilitator.opensouk.ai", 84532: "https://facilitator.sysdev.wtf"} {
+		if got, err := facilitatorOrigin(chain); err != nil || got != want {
+			t.Fatalf("chain %d: got %q, %v; want %q", chain, got, err, want)
+		}
+	}
+	if _, err := facilitatorOrigin(1); err == nil || !strings.Contains(err.Error(), "FACILITATOR_ORIGIN") {
+		t.Fatalf("want error naming FACILITATOR_ORIGIN, got %v", err)
+	}
+	t.Setenv("FACILITATOR_ORIGIN", "https://f.example.test/")
+	if got, err := facilitatorOrigin(1); err != nil || got != "https://f.example.test" {
+		t.Fatalf("override: got %q, %v", got, err)
+	}
+	for _, bad := range []string{"https://x/path", "x"} {
+		t.Setenv("FACILITATOR_ORIGIN", bad)
+		if _, err := facilitatorOrigin(8453); err == nil {
+			t.Fatalf("%q: want error", bad)
+		}
+	}
+}

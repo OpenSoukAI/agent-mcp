@@ -1,0 +1,229 @@
+{
+ "x402Version": 2,
+ "error": "Payment required",
+ "resource": {
+  "url": "https://api.bitrefill.com/x402/invoice/pay",
+  "description": "Pay a Bitrefill invoice in USDC via x402 to buy gift cards, eSIMs & mobile top-ups across 180+ countries.",
+  "mimeType": "application/json",
+  "serviceName": "Bitrefill",
+  "tags": [
+   "checkout",
+   "payment",
+   "gift-cards",
+   "esims",
+   "usdc"
+  ],
+  "iconUrl": "https://www.bitrefill.com/android-chrome-512x512.png"
+ },
+ "accepts": [
+  {
+   "scheme": "exact",
+   "network": "eip155:8453",
+   "amount": "5250000",
+   "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+   "payTo": "0x480CD46E6faDe651a0437DeaddA53D5c8e7D846A",
+   "maxTimeoutSeconds": 1800,
+   "extra": {
+    "name": "USD Coin",
+    "version": "2"
+   }
+  },
+  {
+   "scheme": "exact",
+   "network": "eip155:42161",
+   "amount": "5250000",
+   "asset": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+   "payTo": "0x480CD46E6faDe651a0437DeaddA53D5c8e7D846A",
+   "maxTimeoutSeconds": 1800,
+   "extra": {
+    "name": "USD Coin",
+    "version": "2"
+   }
+  },
+  {
+   "scheme": "exact",
+   "network": "eip155:42161",
+   "amount": "5250000",
+   "asset": "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9",
+   "payTo": "0x480CD46E6faDe651a0437DeaddA53D5c8e7D846A",
+   "maxTimeoutSeconds": 1800,
+   "extra": {
+    "name": "USD\u20ae0",
+    "version": "1"
+   }
+  },
+  {
+   "scheme": "exact",
+   "network": "eip155:137",
+   "amount": "5250000",
+   "asset": "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359",
+   "payTo": "0x480CD46E6faDe651a0437DeaddA53D5c8e7D846A",
+   "maxTimeoutSeconds": 1800,
+   "extra": {
+    "name": "USD Coin",
+    "version": "2"
+   }
+  },
+  {
+   "scheme": "exact",
+   "network": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+   "amount": "5250000",
+   "asset": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+   "payTo": "5yASLjtNssGXDv6bR9e71WXKxRymDiUzbgkGPqkQNgRn",
+   "maxTimeoutSeconds": 1800,
+   "extra": {
+    "feePayer": "BENrLoUbndxoNMUS5JXApGMtNykLjFXXixMtpDwDR9SP"
+   }
+  },
+  {
+   "scheme": "exact",
+   "network": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+   "amount": "5250000",
+   "asset": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+   "payTo": "5yASLjtNssGXDv6bR9e71WXKxRymDiUzbgkGPqkQNgRn",
+   "maxTimeoutSeconds": 1800,
+   "extra": {
+    "feePayer": "BENrLoUbndxoNMUS5JXApGMtNykLjFXXixMtpDwDR9SP"
+   }
+  },
+  {
+   "scheme": "exact",
+   "network": "lnbtc:000000000019d6689c085ae165831e93",
+   "amount": "8835000",
+   "asset": "BTC",
+   "payTo": "03c913d061dfe0adbfd87c0e98e66033be0dbbb2413de26bd363c63970480a9a80",
+   "maxTimeoutSeconds": 1800,
+   "extra": {
+    "assetTransferMethod": "bolt11",
+    "paymentFlow": "upfront",
+    "requestHash": "9e4086eb7f1966057e41038296d3c33a508789b46f4857445a3b3d90f1323747",
+    "requestBindingProfile": "http:1",
+    "requestBindingParams": {
+     "headers": [
+      "content-type"
+     ]
+    },
+    "invoice": "lnbc88350n1p43q4appp5858uljvdlxlg0v4u68twz4ru0gvrk6q3cng60h23ck2mu70d0zfshp5neqgd6mlr9nq2ljpqwpfd57r8fgg0zd5day9w3z68v7epufjxarscqzxgxqrpcgsp5vwj3rusrm3hact2mh8zesrte0wr76ett5h9qrlzvq555d0gzm02s9qxpqysgq36yc68xlpz7hjcurzdhrycekmuq8f35ua8s22mkwq0k4jcmy0g0px0ncs02j43warpk36qffy67n8q0e2p8u69qtz9afqkqz9p5stacqvhm0xj"
+   }
+  }
+ ],
+ "extensions": {
+  "bazaar": {
+   "info": {
+    "input": {
+     "type": "http",
+     "method": "POST",
+     "bodyType": "json",
+     "body": {
+      "invoice_id": "c2b27180-610e-4132-af77-ad42fc0ac444"
+     }
+    },
+    "output": {
+     "type": "json",
+     "example": {
+      "accepted": true,
+      "message": "Payment accepted; poll invoice/status for fulfillment outcome and redemption codes.",
+      "next_step": {
+       "url": "/x402/invoice/status?invoice_id=c2b27180-610e-4132-af77-ad42fc0ac444"
+      }
+     }
+    }
+   },
+   "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "input": {
+      "type": "object",
+      "properties": {
+       "type": {
+        "type": "string",
+        "const": "http"
+       },
+       "method": {
+        "type": "string",
+        "enum": [
+         "POST"
+        ]
+       },
+       "bodyType": {
+        "type": "string",
+        "enum": [
+         "json",
+         "form-data",
+         "text"
+        ]
+       },
+       "body": {
+        "properties": {
+         "invoice_id": {
+          "type": "string",
+          "description": "Invoice id to pay via x402"
+         }
+        },
+        "required": [
+         "invoice_id"
+        ]
+       }
+      },
+      "required": [
+       "type",
+       "method",
+       "bodyType",
+       "body"
+      ],
+      "additionalProperties": false
+     },
+     "output": {
+      "type": "object",
+      "properties": {
+       "type": {
+        "type": "string"
+       },
+       "example": {
+        "type": "object"
+       }
+      },
+      "required": [
+       "type"
+      ]
+     }
+    },
+    "required": [
+     "input"
+    ]
+   }
+  },
+  "builder-code": {
+   "info": {
+    "a": "bc_suil8bdj"
+   },
+   "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "a": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]{1,32}$",
+      "description": "App builder code"
+     },
+     "w": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]{1,32}$",
+      "description": "Wallet builder code"
+     },
+     "s": {
+      "type": "array",
+      "maxItems": 11,
+      "items": {
+       "type": "string",
+       "pattern": "^[a-z0-9_]{1,32}$"
+      },
+      "description": "Service builder codes"
+     }
+    },
+    "additionalProperties": false
+   }
+  }
+ }
+}

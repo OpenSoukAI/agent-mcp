@@ -137,9 +137,6 @@ func verifyAndDecodeTokenWithKeys(rawToken string, keys map[uint8]string) (decod
 	if tok.Version != attributionTokenVersion {
 		return decodedAttributionToken{}, fmt.Errorf("unsupported attribution token version %d (want %d)", tok.Version, attributionTokenVersion)
 	}
-	if tok.MerchantEndpoint == "" {
-		return decodedAttributionToken{}, fmt.Errorf("attribution token missing merchantEndpoint")
-	}
 	if !common.IsHexAddress(tok.SplitRouter) {
 		return decodedAttributionToken{}, fmt.Errorf("attribution token has invalid splitRouter %q", tok.SplitRouter)
 	}
