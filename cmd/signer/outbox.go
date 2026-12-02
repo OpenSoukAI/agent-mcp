@@ -163,11 +163,15 @@ func findByIdempotencyKey(dir string, chainID int64, payer common.Address, key s
 	if key == "" {
 		return outboxEntry{}, false, nil
 	}
-	es, _ := listOutbox(dir)
+	es, errs := listOutbox(dir)
 	for _, e := range es {
 		if e.ChainID == chainID && e.IdempotencyKey == key && common.IsHexAddress(e.Payer) && common.HexToAddress(e.Payer) == payer {
 			return e, true, nil
 		}
+	}
+	// An unreadable entry may be the one holding this key: fail closed rather than let a retry pay twice.
+	if len(errs) > 0 {
+		return outboxEntry{}, false, fmt.Errorf("outbox unreadable, cannot rule out a prior purchase: %w", errors.Join(errs...))
 	}
 	return outboxEntry{}, false, nil
 }

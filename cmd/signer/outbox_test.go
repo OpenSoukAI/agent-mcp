@@ -251,3 +251,17 @@ func TestExpireOutbox(t *testing.T) {
 		t.Fatalf("%+v", e)
 	}
 }
+
+func TestFindByIdempotencyKey_FailsClosedOnUnreadableEntries(t *testing.T) {
+	dir := t.TempDir()
+	e := testEntry("a")
+	payer := common.HexToAddress(e.Payer)
+	os.WriteFile(filepath.Join(dir, "8453-bad.json"), []byte("{broken"), 0o600)
+	if _, ok, err := findByIdempotencyKey(dir, 8453, payer, "key-1"); ok || err == nil {
+		t.Fatalf("no match with corrupt file: ok=%v err=%v; want error", ok, err)
+	}
+	writeOutboxEntry(dir, e)
+	if got, ok, err := findByIdempotencyKey(dir, 8453, payer, "key-1"); err != nil || !ok || got.InvoiceID != "a" {
+		t.Fatalf("match beside corrupt file: %+v %v %v", got, ok, err)
+	}
+}
