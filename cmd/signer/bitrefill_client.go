@@ -31,6 +31,8 @@ const (
 	defaultBitrefillOrigin   = "https://api.bitrefill.com"
 
 	bitrefillMaxBody     = 1 << 20
+	bitrefillCallTimeout = 30 * time.Second
+	bitrefillPayTimeout  = 90 * time.Second
 	bitrefillSessionSkew = 5 * time.Minute
 )
 
@@ -109,7 +111,8 @@ func newBitrefillClient() (*bitrefillClient, error) {
 	return &bitrefillClient{
 		origin: origin,
 		http: &http.Client{
-			Timeout: 30 * time.Second,
+			// No client-wide Timeout: it would cap pay below its 90 s context. Each call carries
+			// its own deadline (bitrefillCallTimeout, or pay's 90 s).
 			// A redirect could carry the session token to another host.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
@@ -130,6 +133,12 @@ var (
 // do sends one request and returns status, headers and the body capped at 1 MiB. Errors never
 // include the request headers.
 func (c *bitrefillClient) do(ctx context.Context, method, path string, query url.Values, body []byte, headers map[string]string) (int, http.Header, []byte, error) {
+	return c.doWithin(ctx, bitrefillCallTimeout, method, path, query, body, headers)
+}
+
+func (c *bitrefillClient) doWithin(ctx context.Context, timeout time.Duration, method, path string, query url.Values, body []byte, headers map[string]string) (int, http.Header, []byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	u := c.origin + path
 	if len(query) > 0 {
 		u += "?" + query.Encode()
@@ -291,8 +300,7 @@ func (c *bitrefillClient) createInvoice(ctx context.Context, token, slug, packag
 	}
 	if status != http.StatusOK && status != http.StatusCreated {
 		if status == http.StatusBadRequest {
-			l := strings.ToLower(string(resp))
-			if strings.Contains(l, "recipient") || strings.Contains(l, "refill") {
+			if needsRecipient(resp) {
 				return bitrefillInvoice{}, errors.New("this Bitrefill product needs a recipient (phone number or account) that the signer cannot supply; nothing was paid")
 			}
 		}
@@ -303,6 +311,19 @@ func (c *bitrefillClient) createInvoice(ctx context.Context, token, slug, packag
 		return bitrefillInvoice{}, errors.New("bitrefill create invoice: response lacks invoice_id or price_usdc")
 	}
 	return inv, nil
+}
+
+// needsRecipient looks only at error_code and message; "bitrefill" is stripped first so the
+// vendor's name is not read as "refill".
+func needsRecipient(body []byte) bool {
+	var e struct {
+		ErrorCode string `json:"error_code"`
+		Message   string `json:"message"`
+	}
+	_ = json.Unmarshal(body, &e)
+	l := strings.ToLower(e.ErrorCode + " " + e.Message)
+	l = strings.ReplaceAll(l, "bitrefill", "")
+	return strings.Contains(l, "recipient") || strings.Contains(l, "refill")
 }
 
 func invoiceBody(invoiceID string) []byte {
@@ -415,10 +436,8 @@ type bitrefillPayResult struct {
 // pay settles the invoice with the signed payment header. A non-2xx status is returned, not an
 // error, so the caller can tell a refusal from a transport failure.
 func (c *bitrefillClient) pay(ctx context.Context, invoiceID, paymentHeader string) (bitrefillPayResult, error) {
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
 	start := c.now()
-	status, hdr, _, err := c.do(ctx, http.MethodPost, "/x402/invoice/pay", nil, invoiceBody(invoiceID), map[string]string{"PAYMENT-SIGNATURE": paymentHeader})
+	status, hdr, _, err := c.doWithin(ctx, bitrefillPayTimeout, http.MethodPost, "/x402/invoice/pay", nil, invoiceBody(invoiceID), map[string]string{"PAYMENT-SIGNATURE": paymentHeader})
 	if err != nil {
 		return bitrefillPayResult{}, err
 	}

@@ -288,6 +288,49 @@ func TestCreateInvoice_RecipientProductRefused(t *testing.T) {
 	}
 }
 
+func TestCreateInvoice_BitrefillNameIsNotARecipientRefusal(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(400)
+		_, _ = w.Write([]byte(`{"error_code":"INVALID_PACKAGE","message":"see https://docs.bitrefill.com/x402 for Bitrefill packages"}`))
+	}))
+	defer srv.Close()
+	_, err := brTestClient(srv).createInvoice(context.Background(), "t", "x", "5", "")
+	if err == nil || strings.Contains(err.Error(), "needs a recipient") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// pay settles on-chain, so neither the http.Client nor the call may cut it below 90 s.
+func TestPay_EffectiveTimeoutAtLeast90s(t *testing.T) {
+	c, err := newBitrefillClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.http.Timeout != 0 && c.http.Timeout < 90*time.Second {
+		t.Fatalf("http.Client.Timeout %v caps pay", c.http.Timeout)
+	}
+	var left time.Duration
+	c.origin = "http://stub.invalid"
+	c.http.Transport = rtFunc(func(r *http.Request) (*http.Response, error) {
+		d, ok := r.Context().Deadline()
+		if !ok {
+			t.Error("pay request has no deadline")
+		}
+		left = time.Until(d)
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("{}")), Request: r}, nil
+	})
+	if _, err := c.pay(context.Background(), "inv", "H"); err != nil {
+		t.Fatal(err)
+	}
+	if left < 85*time.Second {
+		t.Fatalf("pay deadline %v, want about 90s", left)
+	}
+}
+
+type rtFunc func(*http.Request) (*http.Response, error)
+
+func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func TestCreateInvoice_ErrorsNeverCarryToken(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(500)
