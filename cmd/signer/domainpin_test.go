@@ -99,16 +99,17 @@ func TestPinDomain_ChargeUsesSplitRouter(t *testing.T) {
 
 func TestPinDomain_SpecTableMatchesBackend(t *testing.T) {
 	want := map[string][3]string{
-		"ReviewCommitment":       {"ReviewRegistry", "1", "REVIEW_REGISTRY"},
-		"VoteCommitment":         {"ReferrerVotes", "1", "REVIEW_REGISTRY"},
-		"CashbackRateCommitment": {"ReferrerCashbackRate", "1", "REVIEW_REGISTRY"},
-		"IntentAccessCommitment": {"ReferrerIntentAccess", "1", "REVIEW_REGISTRY"},
-		"IntentMarkCommitment":   {"ReferrerIntentAccess", "1", "REVIEW_REGISTRY"},
-		"IntentSkipCommitment":   {"ReferrerIntentAccess", "1", "REVIEW_REGISTRY"},
-		"TelegramLinkCommitment": {"ReferrerTelegramLink", "1", "REVIEW_REGISTRY"},
-		"ChargeCommitment":       {"ReferrerMPPCharge", "1", "SPLIT_ROUTER"},
+		"ReviewCommitment":           {"ReviewRegistry", "1", "REVIEW_REGISTRY"},
+		"VoteCommitment":             {"ReferrerVotes", "1", "REVIEW_REGISTRY"},
+		"CashbackRateCommitment":     {"ReferrerCashbackRate", "1", "REVIEW_REGISTRY"},
+		"IntentAccessCommitment":     {"ReferrerIntentAccess", "1", "REVIEW_REGISTRY"},
+		"IntentMarkCommitment":       {"ReferrerIntentAccess", "1", "REVIEW_REGISTRY"},
+		"IntentSkipCommitment":       {"ReferrerIntentAccess", "1", "REVIEW_REGISTRY"},
+		"TelegramLinkCommitment":     {"ReferrerTelegramLink", "1", "REVIEW_REGISTRY"},
+		"ChargeCommitment":           {"ReferrerMPPCharge", "1", "SPLIT_ROUTER"},
+		"ExternalPurchaseCommitment": {"OpenSoukExternalPurchase", "1", "SPLIT_ROUTER"},
 	}
-	specs := []domainSpec{specReview, specVote, specCashbackRate, specIntentAccess, specIntentMark, specIntentSkip, specTelegramLink, specCharge}
+	specs := []domainSpec{specReview, specVote, specCashbackRate, specIntentAccess, specIntentMark, specIntentSkip, specTelegramLink, specCharge, specExternalPurchase}
 	if len(specs) != len(want) {
 		t.Fatalf("%d specs, want %d", len(specs), len(want))
 	}
