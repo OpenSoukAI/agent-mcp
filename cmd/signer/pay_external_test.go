@@ -103,6 +103,7 @@ type extOpts struct {
 	noLog         bool
 	facilitator   func(n int) (int, string) // n is 1-based
 	status        func(e *extEnv) string    // status body; default delivered
+	statusCode    int                       // status route HTTP code; default 200
 	inspectOnPaid func(e *extEnv)
 }
 
@@ -246,6 +247,10 @@ func externalPayEnv(t *testing.T, opts extOpts) *extEnv {
 			e.mu.Lock()
 			e.statusCalls++
 			e.mu.Unlock()
+			if opts.statusCode != 0 {
+				w.WriteHeader(opts.statusCode)
+				return
+			}
 			if opts.status != nil {
 				_, _ = w.Write([]byte(opts.status(e)))
 				return

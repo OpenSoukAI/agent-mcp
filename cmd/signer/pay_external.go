@@ -80,6 +80,17 @@ type extPurchase struct {
 	out        payForProductOutput
 }
 
+// newFlushEnv is the outbox environment shared by pay_for_product and get_bitrefill_order.
+func newFlushEnv(dir string, chainID int64, chain paymentChain, facilitator string) flushEnv {
+	return flushEnv{
+		dir: dir, chainID: chainID, chain: chain, facilitator: facilitator,
+		// The report body carries the raw token and the buyer signature: never follow a redirect.
+		http:   &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		keyFor: func(id string) (Signer, error) { return signerKeys.KeyFor(id) },
+		now:    time.Now,
+	}
+}
+
 func nothingPaid(err error) error {
 	if strings.Contains(err.Error(), "nothing was") {
 		return err
@@ -138,13 +149,7 @@ func payExternal(ctx context.Context, in payForProductInput, tok decodedAttribut
 	}
 	p := &extPurchase{
 		key: key, chainID: chainID, br: br, wait: wait,
-		env: flushEnv{
-			dir: dir, chainID: chainID, chain: client, facilitator: facilitator,
-			// The report body carries the raw token and the buyer signature: never follow a redirect.
-			http:   &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-			keyFor: func(id string) (Signer, error) { return signerKeys.KeyFor(id) },
-			now:    time.Now,
-		},
+		env: newFlushEnv(dir, chainID, client, facilitator),
 	}
 	flushOutbox(ctx, p.env)
 
@@ -357,9 +362,12 @@ func (p *extPurchase) fillOutput() {
 	o.InvoiceID = e.InvoiceID
 	o.AmountUSDC = e.AmountUSDC
 	o.TxHash = e.TxHash
-	o.PaymentStatus = "settled"
-	if e.TxHash == "" {
-		o.PaymentStatus = "unconfirmed"
+	// An empty State means get_bitrefill_order found no outbox entry: nothing is known about the payment.
+	if e.State != "" {
+		o.PaymentStatus = "settled"
+		if e.TxHash == "" {
+			o.PaymentStatus = "unconfirmed"
+		}
 	}
 	order := "pending"
 	if p.statusBody != nil {
