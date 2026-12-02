@@ -170,7 +170,11 @@ func handleAddProduct(
 	}
 	out.MetadataSynced = true
 
-	out.NextSteps = "check_product_readiness on the endpoint_url to confirm it is wired for referral payments"
+	if external {
+		out.NextSteps = "check_product_readiness with external_slug, external_package_value and product_id " + out.ProductID + " to confirm the product is wired for referral payments"
+	} else {
+		out.NextSteps = "check_product_readiness on the endpoint_url to confirm it is wired for referral payments"
+	}
 	return nil, out, nil
 }
 

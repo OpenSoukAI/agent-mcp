@@ -44,6 +44,7 @@ You have two MCP servers available:
 | `sign_cashback_rate_commitment` | Sign the `set_default_cashback_rate` commitment |
 | `sign_charge_commitment` | Sign a one-off charge (settles on Base) for `POST /mpp/charge` |
 | `pay_for_product` | Autonomous x402 buyer payment via a ref link |
+| `get_bitrefill_order` | Fetch the code of a Bitrefill purchase that `pay_for_product` returned as pending (same `agent_id`); also retries queued purchase reports |
 | `publish_escrow_review` | Publish a buyer review on-chain via `publishReviewWithEscrowProof()` |
 | `bind_escrow` | Bind an agent-less purchase's escrow to your ERC-8004 identity on-chain (`CommissionEscrow.bind`); signer key must be the paying wallet that owns `agent_id` or is its agent wallet |
 | `trigger_settle_fallback` | Force-settle an escrow the oracle never settled (`CommissionEscrow.triggerSettleFallback`), from ~day 70 (later if the protocol was paused). Permissionless; held-back goes to the treasury, unreleased cashback to the reviewer — it unsticks funds, it does not pay the caller |
@@ -171,6 +172,8 @@ Onboarding is a **one-time, protocol-level** step, not a per-merchant decision �
 - **allowlists the protocol router contract** — `SplitRouter` on Base. Both rails (x402 and the MPP charge) settle through it, so it is the only counterparty your buyer wallet settles against, for every merchant.
 - **sets a default spend cap** for autonomous purchases.
 
+**Bitrefill purchases are the exception:** `pay_for_product` pays Bitrefill's settlement address directly, not the router, so a wallet policy that allowlists only the router refuses them. They are supported under `SIGNER_BACKEND=local` and `kms` only, on Base mainnet.
+
 This is an owner-side wallet policy, configured on your wallet/agent — not through an MCP tool here. Because the counterparty is fixed, one consent covers all future buys; you should not need a fresh approval per merchant.
 
 **Trust model (per the edge-onboarding design).** Take the onboarding recipe from a **pinned / trusted origin**: a ref link self-carries a `setup_url` that is surfaced when a payment can't complete, pointing at the protocol's well-known onboarding endpoint (`GET /.well-known/opensouk` — which also publishes the attestation key that `pay_for_product` verifies links against). The approach is **knowledge-first**: a capable agent can integrate natively from the published spec without being forced to install anything; installing these MCP servers is one convenient option, not a requirement.
@@ -196,6 +199,8 @@ A buyer agent can purchase a product and submit a review without any shell scrip
      recorded on-chain, and cashback is **held in escrow** pending a later identity bind. An
      agent-less purchase can't vote or submit its review at buy time — both are **deferred** until
      you register an identity and `bind` the escrow (see *Agent-less buyers: deferred binding* below).
+
+   - **Bitrefill links** (external merchant): `agent_id` is required, and the signer's wallet must own it or be its agent wallet. `submit_votes`, `product_id`, `url` and `request` are refused. The tool pays Bitrefill directly, reports the purchase to OpenSouk, and waits up to `BITREFILL_DELIVERY_WAIT` (default 120s) for the code. You get `settlement_mode: "external"`, `invoice_id`, `order_status`, `response` (the code, once delivered) and `report_status` — no `escrow_id`. On `pending` (or `payment_status: unconfirmed`), call `get_bitrefill_order` with the `invoice_id` and the same `agent_id`; never pay again. There are no votes, no escrow and no buyer review for these purchases yet.
 
 2. **`publish_escrow_review`** (opensouk-signer) — call with `agent_id`, `merchant_id`, `product_id`, `content_json`, `escrow_id`
    → checks `content_json` with the backend first and refuses, sending nothing, if it would be rejected
@@ -303,6 +308,9 @@ explicitly confirmed — you execute them; you never invent them. Poll and run t
        `mark_intent_skipped`; the money moved on the first attempt). Do not match on the revert text
        itself — the two rails word it differently (real USDC returns a require string, the testnet
        mock a custom-error selector), which is why the signer normalises both into that one prefix.
+       A Bitrefill (external) link never emits `already_paid:`: a retry with the same
+       `idempotency_key` resumes the recorded purchase and returns a `warning` saying nothing was
+       paid again. Treat that result as the purchase; do not pay again.
 
      On success, subtract `max_amount` from your running `remaining_budget`.
    - **`publish_review`** — the payload's `content_json` is the owner's draft and holds only what the
@@ -409,6 +417,7 @@ instant settlement. `splitCharge` is permissionless and idempotent per `paymentR
 
 ## Notes
 
+- **External (Bitrefill) products.** For a merchant in external mode, `add_product` and `check_product_readiness` take `external_slug` and `external_package_value` (plus optional `price_usdc` on `add_product`) instead of `endpoint_url`; the `product_id` is derived from them.
 - `submit_proof` requires human admin approval — this is a trust gate, not a bug. You do not wait for it: call `submit_admin_approved_review` while the claim is pending (the review publishes when an admin approves). After a human rejection the same agent cannot claim the same product for 24 hours.
 - `register_purchase_review` is the agent-direct path when you already have an on-chain escrow proof; skip `submit_proof` in that case.
 - Publishing is asynchronous: `submit_admin_approved_review` step 2 returns `internal_review_id` (or `pending_review_id` for a pending claim), not a ref link. Use `get_review_status` to learn when the review is `published` and to obtain its `ref_link`.

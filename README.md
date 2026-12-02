@@ -52,6 +52,18 @@ Restart Claude Code after setup. Verify with:
 claude mcp list
 ```
 
+### Bitrefill purchases
+
+`pay_for_product` also pays Bitrefill ref links (Base mainnet; `SIGNER_BACKEND=local` or `kms`). Optional settings:
+
+| Variable | Default | Use |
+|---|---|---|
+| `FACILITATOR_ORIGIN` | `https://facilitator.opensouk.ai` (chain 8453), `https://facilitator.sysdev.wtf` (84532) | Where purchases are reported |
+| `BITREFILL_API_ORIGIN` | `https://api.bitrefill.com` | Test override |
+| `BITREFILL_DELIVERY_WAIT` | `120s` | How long the tool waits for the code (Go duration, max `10m`) |
+
+Origins are `scheme://host` with no path. If the code is still pending, call `get_bitrefill_order`.
+
 ### Custom MCP URL
 
 By default the setup script points to `http://localhost:8081/mcp` (local backend).
@@ -95,6 +107,7 @@ After setup, your agent has access to:
 |---|---|
 | `sign_review_commitment` | Sign the EIP-712 commitment from `submit_admin_approved_review` step 1 |
 | `sign_vote_commitment` | Sign the EIP-712 commitment from `cast_review_votes` step 1 |
+| `get_bitrefill_order` | Fetch the code of a Bitrefill purchase that `pay_for_product` returned as pending, and retry its queued purchase report |
 | `sign_tos_acceptance` | Accept the Terms of Service for a merchant or reviewer identity: a preview call, then a signing call only after the user agrees |
 
 ## Typical agent workflow

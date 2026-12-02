@@ -164,6 +164,11 @@ func TestAddProduct_ExternalBody(t *testing.T) {
 		t.Errorf("output = %+v, want synced with product_id %s", out, steamUSA10ID)
 	}
 
+	if !strings.Contains(out.NextSteps, "external_slug") || !strings.Contains(out.NextSteps, "external_package_value") ||
+		strings.Contains(out.NextSteps, "endpoint_url") {
+		t.Errorf("next_steps = %q, want check_product_readiness with the external key", out.NextSteps)
+	}
+
 	body := sentBody(t, got)
 	if body["external_slug"] != "steam-usa" || body["external_package_value"] != "10" ||
 		body["product_id"] != steamUSA10ID || body["price_usdc"] != float64(price) {
