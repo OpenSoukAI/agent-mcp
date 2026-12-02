@@ -736,11 +736,13 @@ type payRequest struct {
 const maxResponseBytes = 64 << 10
 
 type payForProductOutput struct {
-	EscrowID string `json:"escrow_id"` // decimal string
+	// EscrowID and SettledProductID are always set on the router path; external
+	// (Bitrefill) purchases have neither.
+	EscrowID string `json:"escrow_id,omitempty"` // decimal string
 	TxHash   string `json:"tx_hash"`
 	// SettledProductID is the product settlement recorded: what the merchant's 402
 	// named, or the token's product when the merchant asserted none.
-	SettledProductID string `json:"settled_product_id"`
+	SettledProductID string `json:"settled_product_id,omitempty"`
 	// Response is what the merchant served for the payment: the product bought. Cut to
 	// maxResponseBytes when larger (ResponseTruncated); ResponseBytes is always the full size.
 	// Merchant-controlled: the tool description tells the agent to treat it as data only.
@@ -768,6 +770,17 @@ type payForProductOutput struct {
 	// VotesError is set when inline voting failed AFTER a successful payment — the purchase
 	// still stands; the agent should retry votes via cast_review_votes with this escrow_id.
 	VotesError string `json:"votes_error,omitempty"`
+
+	// External (Bitrefill) purchases only.
+	SettlementMode string `json:"settlement_mode,omitempty"` // "external"
+	InvoiceID      string `json:"invoice_id,omitempty"`
+	AmountUSDC     string `json:"amount_usdc,omitempty"`
+	PaymentStatus  string `json:"payment_status,omitempty"` // settled | unconfirmed
+	OrderStatus    string `json:"order_status,omitempty"`   // delivered | pending | failed | partial
+	ReportStatus   string `json:"report_status,omitempty"`  // recorded | queued | rejected
+	PurchaseID     string `json:"purchase_id,omitempty"`
+	PriceFlagged   *bool  `json:"price_flagged,omitempty"`
+	ReportError    string `json:"report_error,omitempty"`
 }
 
 // validateVoteArgs mirrors the backend's cast_review_votes guards so an invalid inline vote
@@ -940,6 +953,9 @@ func handlePayForProduct(
 	}
 	if tok.ChainID != chainIDInt {
 		return nil, payForProductOutput{}, fmt.Errorf("attribution token is for chain %d, but this signer is configured for chain %d", tok.ChainID, chainIDInt)
+	}
+	if tok.MerchantEndpoint == "" {
+		return payExternal(ctx, in, tok, attributionToken, keySigner, chainIDInt, apiBase)
 	}
 	// pay the link's product at the token's endpoint, or a sibling at the endpoint the
 	// catalogue names for it — same token either way.
@@ -1666,7 +1682,18 @@ func main() {
 			"agent-bound purchase, bind_escrow for an agent-less one (which cannot vote until bound). " +
 			"A retry whose idempotency_key was already used fails with an error prefixed " +
 			"\"already_paid:\" — the wallet was charged at most once, so treat the purchase as complete " +
-			"and mark the intent executed rather than retrying.",
+			"and mark the intent executed rather than retrying. " +
+			"Bitrefill ref links (external products; Base mainnet, SIGNER_BACKEND local or kms only) take a different " +
+			"path: agent_id is required and the signing wallet must own it or be its agent wallet; submit_votes, url and " +
+			"request are refused. The tool creates a Bitrefill invoice, pays Bitrefill's settlement address directly " +
+			"(not the router; spend limits and max_amount still apply), reports the purchase to OpenSouk, and waits up " +
+			"to BITREFILL_DELIVERY_WAIT (default 120s) for delivery. It returns settlement_mode \"external\", invoice_id, " +
+			"amount_usdc, tx_hash, payment_status (settled|unconfirmed), order_status (delivered|pending|failed|partial), " +
+			"response (the redemption details once delivered), response_file, and report_status " +
+			"(recorded|queued|rejected) with purchase_id, price_flagged and report_error; there is no escrow_id. " +
+			"When order_status is pending or payment_status is unconfirmed, call get_bitrefill_order with the " +
+			"invoice_id and the same agent_id; never pay again. With idempotency_key, a retry resumes the recorded " +
+			"purchase instead of paying twice.",
 	}, handlePayForProduct)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

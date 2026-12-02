@@ -39,6 +39,8 @@ const (
 	authSearchBlocks   = 3600
 	authLogChunk       = 1000
 	authExpirySlack    = 60
+
+	expiredUnusedReason = "authorization expired unused; nothing was paid"
 )
 
 // findAuthorizationTx makes one pass over [fromBlock, min(latest, fromBlock+authSearchBlocks)].
@@ -250,7 +252,7 @@ func advanceAwaiting(ctx context.Context, env flushEnv, e *outboxEntry) {
 			e.LastError = shortErr(err)
 		case expired:
 			e.State = stateFailed
-			e.LastError = "authorization expired unused; nothing was paid"
+			e.LastError = expiredUnusedReason
 		}
 		return
 	}

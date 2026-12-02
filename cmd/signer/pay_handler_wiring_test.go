@@ -56,8 +56,15 @@ type seenRequest struct {
 // requestLog records the merchant's endpoint calls; the handler's requests arrive concurrently
 // with the test goroutine.
 type requestLog struct {
-	mu   sync.Mutex
-	reqs []seenRequest
+	mu    sync.Mutex
+	reqs  []seenRequest
+	paths []string // every request path the stub server saw
+}
+
+func (l *requestLog) allPaths() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.paths...)
 }
 
 func (l *requestLog) all() []seenRequest {
@@ -77,6 +84,9 @@ func payTestEnvWith(t *testing.T, opts merchantOpts) (string, *requestLog) {
 
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.mu.Lock()
+		log.paths = append(log.paths, r.URL.Path)
+		log.mu.Unlock()
 		switch {
 		case r.URL.Path == "/.well-known/opensouk":
 			w.Header().Set("Content-Type", "application/json")
