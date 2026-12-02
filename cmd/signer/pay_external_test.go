@@ -370,7 +370,7 @@ func (e *extEnv) serveRPC(w http.ResponseWriter, r *http.Request) {
 		return m
 	}
 	e.mu.Lock()
-	paid := e.paid
+	paid, noLog := e.paid, e.opts.noLog
 	e.mu.Unlock()
 	switch req.Method {
 	case "eth_chainId":
@@ -408,13 +408,13 @@ func (e *extEnv) serveRPC(w http.ResponseWriter, r *http.Request) {
 		out, _ := m.Outputs.Pack(addr)
 		reply("0x" + common.Bytes2Hex(out))
 	case "eth_getLogs":
-		if !paid || e.opts.noLog {
+		if !paid || noLog {
 			reply([]any{})
 			return
 		}
 		reply([]any{remarshal(e.authLog())})
 	case "eth_getTransactionReceipt":
-		if !paid || e.opts.noLog {
+		if !paid || noLog {
 			reply(nil)
 			return
 		}
@@ -687,6 +687,84 @@ func TestPayExternal_IdempotentRetryResumes(t *testing.T) {
 	}
 	if !strings.Contains(second.Warning, "resumed") || !strings.Contains(second.Warning, "nothing was paid again") {
 		t.Fatalf("warning %q", second.Warning)
+	}
+}
+
+// setOpts changes the stub's behaviour between calls.
+func (e *extEnv) setOpts(f func(o *extOpts)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	f(&e.opts)
+}
+
+// Review Focus 5, after a timeout: the first call ends with its entry in awaiting_tx (the paid POST
+// answers 500 after the transfer landed). The retry must not create or pay again. "flush" lets
+// flushOutbox advance the entry before the lookup; "finish" disables the flush so the resume runs
+// its own tx lookup with a zero hint.
+func TestPayExternal_IdempotentRetryResumesAwaitingTx(t *testing.T) {
+	for _, mode := range []string{"flush", "finish"} {
+		t.Run(mode, func(t *testing.T) {
+			e := externalPayEnv(t, extOpts{payStatus: http.StatusInternalServerError})
+			_, err := e.pay(payForProductInput{IdempotencyKey: "intent-1"})
+			if err == nil || !strings.Contains(err.Error(), "may have moved") {
+				t.Fatalf("first call: %v", err)
+			}
+			if en := e.onlyEntry(); en.State != stateAwaitingTx {
+				t.Fatalf("after first call: state %s", en.State)
+			}
+			e.setOpts(func(o *extOpts) { o.payStatus = http.StatusOK })
+			if mode == "finish" {
+				outboxFlushBudget = 0
+			}
+			out, err := e.pay(payForProductInput{IdempotencyKey: "intent-1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, creates, paid, _ := e.counts()
+			if creates != 1 || paid != 1 {
+				t.Fatalf("creates %d paid %d", creates, paid)
+			}
+			if out.InvoiceID != extInvoice || out.PaymentStatus != "settled" || out.TxHash != extTxHash.Hex() ||
+				out.OrderStatus != "delivered" || out.ReportStatus != "recorded" || out.Warning != resumedWarning {
+				t.Fatalf("retry: %+v", out)
+			}
+			if en := e.onlyEntry(); en.State != stateDone {
+				t.Fatalf("after retry: state %s", en.State)
+			}
+		})
+	}
+}
+
+// The first call ends ready (facilitator 503 throughout); the retry reports it, with or without
+// the flush doing so first, and never pays again.
+func TestPayExternal_IdempotentRetryResumesReady(t *testing.T) {
+	for _, mode := range []string{"flush", "finish"} {
+		t.Run(mode, func(t *testing.T) {
+			e := externalPayEnv(t, extOpts{facilitator: func(int) (int, string) { return http.StatusServiceUnavailable, `{}` }})
+			first, err := e.pay(payForProductInput{IdempotencyKey: "intent-1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if first.ReportStatus != "queued" || e.onlyEntry().State != stateReady {
+				t.Fatalf("first call: %+v", first)
+			}
+			e.setOpts(func(o *extOpts) { o.facilitator = nil })
+			if mode == "finish" {
+				outboxFlushBudget = 0
+			}
+			out, err := e.pay(payForProductInput{IdempotencyKey: "intent-1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, creates, paid, _ := e.counts()
+			if creates != 1 || paid != 1 {
+				t.Fatalf("creates %d paid %d", creates, paid)
+			}
+			if out.InvoiceID != first.InvoiceID || out.PaymentStatus != "settled" || out.ReportStatus != "recorded" ||
+				out.PurchaseID != "17" || out.Warning != resumedWarning {
+				t.Fatalf("retry: %+v", out)
+			}
+		})
 	}
 }
 
