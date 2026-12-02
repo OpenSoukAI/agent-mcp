@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -54,7 +55,16 @@ type outboxEntry struct {
 	Attempts         int         `json:"attempts"`
 	State            outboxState `json:"state"`
 	PriceFlagged     *bool       `json:"priceFlagged,omitempty"`
+	// Facilitator and Router name the deployment that recorded the entry; only it may advance it.
+	Facilitator string `json:"facilitator"`
+	Router      string `json:"router"`
+	// Rev counts writes; updateOutboxEntry refuses a copy whose Rev is stale.
+	Rev int64 `json:"rev"`
 }
+
+// outboxMu serialises outbox writes in this process, so a get_bitrefill_order flush and a
+// pay_for_product that is still waiting cannot interleave on one entry.
+var outboxMu sync.Mutex
 
 // outboxDir is the sibling of the response directory, so SIGNER_RESPONSE_DIR moves both.
 func outboxDir(home func() (string, error)) (string, error) {
@@ -71,6 +81,12 @@ func outboxFileName(chainID int64, invoiceID string) string {
 }
 
 func writeOutboxEntry(dir string, e outboxEntry) error {
+	outboxMu.Lock()
+	defer outboxMu.Unlock()
+	return writeOutboxEntryLocked(dir, e)
+}
+
+func writeOutboxEntryLocked(dir string, e outboxEntry) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -81,35 +97,67 @@ func writeOutboxEntry(dir string, e outboxEntry) error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(dir, outboxFileName(e.ChainID, e.InvoiceID))
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	name := outboxFileName(e.ChainID, e.InvoiceID)
+	f, err := os.CreateTemp(dir, name+".*.tmp")
 	if err != nil {
 		return err
 	}
-	if err := f.Chmod(0o600); err != nil {
+	tmp := f.Name()
+	fail := func(err error) error {
 		f.Close()
+		os.Remove(tmp)
 		return err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		return fail(err)
 	}
 	if _, err := f.Write(data); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return err
+		return fail(err)
 	}
 	if err := f.Sync(); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return err
+		return fail(err)
 	}
 	if err := f.Close(); err != nil {
 		os.Remove(tmp)
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
 		os.Remove(tmp)
 		return err
 	}
 	return nil
+}
+
+// updateOutboxEntry writes e only if the stored entry still has e's Rev. Otherwise it loads the
+// stored entry into e and returns false, so a stale copy never overwrites a newer state.
+func updateOutboxEntry(dir string, e *outboxEntry) (bool, error) {
+	outboxMu.Lock()
+	defer outboxMu.Unlock()
+	cur, found, err := readOutboxEntry(dir, e.ChainID, e.InvoiceID)
+	if err != nil {
+		return false, err
+	}
+	if found && cur.Rev != e.Rev {
+		*e = cur
+		return false, nil
+	}
+	next := *e
+	next.Rev++
+	if err := writeOutboxEntryLocked(dir, next); err != nil {
+		return false, err
+	}
+	*e = next
+	return true, nil
+}
+
+func removeOutboxEntry(dir string, chainID int64, invoiceID string) error {
+	outboxMu.Lock()
+	defer outboxMu.Unlock()
+	err := os.Remove(filepath.Join(dir, outboxFileName(chainID, invoiceID)))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 func readOutboxFile(path string) (outboxEntry, error) {
@@ -268,11 +316,11 @@ func expireOutbox(dir string, now time.Time) error {
 			e.State = stateFailed
 			e.LastError = "gave up after 30 days"
 			e.UpdatedAt = now
-			if err := writeOutboxEntry(dir, e); err != nil {
+			if _, err := updateOutboxEntry(dir, &e); err != nil {
 				errs = append(errs, err)
 			}
 		case e.State == stateDone && now.Sub(e.UpdatedAt) > outboxRetention:
-			if err := os.Remove(filepath.Join(dir, outboxFileName(e.ChainID, e.InvoiceID))); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			if err := removeOutboxEntry(dir, e.ChainID, e.InvoiceID); err != nil {
 				errs = append(errs, err)
 			}
 		}

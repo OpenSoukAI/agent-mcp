@@ -6,7 +6,11 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"net/url"
+	"os"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum"
@@ -88,28 +92,44 @@ func receiptAuthorizes(r *types.Receipt, payer common.Address, nonce [32]byte) b
 	return false
 }
 
-func awaitPaymentTx(ctx context.Context, c paymentChain, payer common.Address, nonce [32]byte, fromBlock uint64, hint common.Hash, budget time.Duration) (common.Hash, bool, error) {
+// awaitPaymentTx polls for the payment tx until budget. A missing receipt or a failed search is
+// retried, since load-balanced RPCs lag; only a revert is an error. lookupErr is the last such
+// failure (RPC URL redacted) when the budget runs out without a find.
+func awaitPaymentTx(ctx context.Context, c paymentChain, payer common.Address, nonce [32]byte, fromBlock uint64, hint common.Hash, budget time.Duration) (h common.Hash, found bool, lookupErr string, err error) {
 	if hint != (common.Hash{}) {
 		if r, err := c.TransactionReceipt(ctx, hint); err == nil && r != nil && receiptAuthorizes(r, payer, nonce) && r.Status == types.ReceiptStatusSuccessful {
-			return hint, true, nil
+			return hint, true, "", nil
 		}
 	}
 	bctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
+	var last error
 	for {
 		h, ok, err := findAuthorizationTx(bctx, c, payer, nonce, fromBlock)
 		if err == nil && ok {
-			if err := requireSuccessful(bctx, c, h); err != nil {
-				return common.Hash{}, false, err
+			r, rerr := c.TransactionReceipt(bctx, h)
+			switch {
+			case rerr == nil && r != nil && r.Status != types.ReceiptStatusSuccessful:
+				return common.Hash{}, false, "", fmt.Errorf("payment tx %s reverted", h)
+			case rerr == nil && r != nil:
+				return h, true, "", nil
+			case rerr == nil:
+				rerr = errors.New("no receipt")
 			}
-			return h, true, nil
+			err = fmt.Errorf("receipt for payment tx %s: %w", h, rerr)
+		}
+		if err != nil && bctx.Err() == nil {
+			last = err
 		}
 		select {
 		case <-bctx.Done():
 			if ctx.Err() != nil {
-				return common.Hash{}, false, ctx.Err()
+				return common.Hash{}, false, "", ctx.Err()
 			}
-			return common.Hash{}, false, nil
+			if last != nil {
+				return common.Hash{}, false, shortErr(last), nil
+			}
+			return common.Hash{}, false, "", nil
 		case <-time.After(authLogPollInterval):
 		}
 	}
@@ -119,6 +139,9 @@ func requireSuccessful(ctx context.Context, c paymentChain, h common.Hash) error
 	r, err := c.TransactionReceipt(ctx, h)
 	if err != nil {
 		return fmt.Errorf("receipt for payment tx %s: %w", h, err)
+	}
+	if r == nil {
+		return fmt.Errorf("receipt for payment tx %s: no receipt", h)
 	}
 	if r.Status != types.ReceiptStatusSuccessful {
 		return fmt.Errorf("payment tx %s reverted", h)
@@ -174,6 +197,7 @@ type flushEnv struct {
 	chainID     int64
 	chain       paymentChain
 	facilitator string
+	router      common.Address
 	http        *http.Client
 	keyFor      func(agentID string) (Signer, error)
 	now         func() time.Time
@@ -199,16 +223,78 @@ func signEntry(ctx context.Context, s Signer, e *outboxEntry) error {
 	return nil
 }
 
+// shortErr is err's text, RPC URL redacted, cut to 300 bytes: fit for LastError and tool output.
 func shortErr(err error) string {
-	m := err.Error()
+	m := redactRPCText(err)
 	if len(m) > 300 {
 		m = m[:300]
 	}
 	return m
 }
 
-// advanceEntry takes one step and reports whether e changed. Every change is persisted.
+const rpcURLMask = "<BASE_RPC_URL>"
+
+// redactRPCText removes BASE_RPC_URL, which often carries an API key, from err's text. go-ethereum's
+// HTTP transport returns a *url.Error that quotes the full URL.
+func redactRPCText(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	var secrets []string
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		secrets = append(secrets, ue.URL)
+	}
+	if raw := strings.TrimSpace(os.Getenv("BASE_RPC_URL")); raw != "" {
+		secrets = append(secrets, raw)
+		if u, perr := url.Parse(raw); perr == nil {
+			secrets = append(secrets, u.String(), u.Redacted(), u.EscapedPath(), u.Path, u.RawQuery)
+			if u.User != nil {
+				secrets = append(secrets, u.User.String())
+				if pw, ok := u.User.Password(); ok {
+					secrets = append(secrets, pw)
+				}
+			}
+		}
+	}
+	sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
+	for _, sec := range secrets {
+		if len(sec) > 1 {
+			msg = strings.ReplaceAll(msg, sec, rpcURLMask)
+		}
+	}
+	return msg
+}
+
+// redactRPCErr is err with the RPC URL redacted, for errors returned to the caller.
+func redactRPCErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	return errors.New(redactRPCText(err))
+}
+
+// owns reports whether e was recorded by this deployment: same chain, facilitator and SplitRouter.
+// Another signer on the same chain (say a mainnet-test one beside prod) shares the outbox dir, and
+// reporting its entries here would sign for the wrong router and post to the wrong facilitator.
+// An entry without these fields is not ours either.
+func (env flushEnv) owns(e outboxEntry) bool {
+	return e.ChainID == env.chainID && e.Facilitator != "" && strings.EqualFold(e.Facilitator, env.facilitator) &&
+		env.router != (common.Address{}) && common.IsHexAddress(e.Router) && common.HexToAddress(e.Router) == env.router
+}
+
+func (env flushEnv) stamp(e *outboxEntry) {
+	e.Facilitator = env.facilitator
+	e.Router = env.router.Hex()
+}
+
+// advanceEntry takes one step and reports whether e changed. Every change is persisted, unless the
+// stored entry moved on meanwhile; e then holds the stored entry.
 func advanceEntry(ctx context.Context, env flushEnv, e *outboxEntry) bool {
+	if !env.owns(*e) {
+		return false
+	}
 	before := *e
 	switch e.State {
 	case stateAwaitingTx:
@@ -222,7 +308,7 @@ func advanceEntry(ctx context.Context, env flushEnv, e *outboxEntry) bool {
 		e.LastError != before.LastError || e.Attempts != before.Attempts
 	if changed {
 		e.UpdatedAt = env.now().UTC()
-		if err := writeOutboxEntry(env.dir, *e); err != nil {
+		if _, err := updateOutboxEntry(env.dir, e); err != nil {
 			e.LastError = "could not persist outbox entry: " + shortErr(err)
 		}
 	}
@@ -287,7 +373,7 @@ func flushOutbox(ctx context.Context, env flushEnv) []outboxEntry {
 		if ctx.Err() != nil {
 			break
 		}
-		if es[i].ChainID == env.chainID && (es[i].State == stateAwaitingTx || es[i].State == stateReady) {
+		if env.owns(es[i]) && (es[i].State == stateAwaitingTx || es[i].State == stateReady) {
 			advanceEntry(ctx, env, &es[i])
 		}
 	}

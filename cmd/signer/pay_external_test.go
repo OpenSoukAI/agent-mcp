@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/big"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -105,6 +107,8 @@ type extOpts struct {
 	status        func(e *extEnv) string    // status body; default delivered
 	statusCode    int                       // status route HTTP code; default 200
 	inspectOnPaid func(e *extEnv)
+	rpcPath       string // BASE_RPC_URL path; default /rpc
+	rpcDeadAfter  bool   // once paid, the RPC drops every connection
 }
 
 type extEnv struct {
@@ -270,7 +274,18 @@ func externalPayEnv(t *testing.T, opts extOpts) *extEnv {
 			}
 			w.WriteHeader(st)
 			_, _ = w.Write([]byte(body))
-		case r.URL.Path == "/rpc":
+		case strings.HasPrefix(r.URL.Path, "/rpc"):
+			e.mu.Lock()
+			dead := e.paid && e.opts.rpcDeadAfter
+			e.mu.Unlock()
+			if dead {
+				if hj, ok := w.(http.Hijacker); ok {
+					if c, _, err := hj.Hijack(); err == nil {
+						c.Close()
+						return
+					}
+				}
+			}
 			e.serveRPC(w, r)
 		default:
 			http.NotFound(w, r)
@@ -300,7 +315,11 @@ func externalPayEnv(t *testing.T, opts extOpts) *extEnv {
 	t.Setenv("ATTESTATION_ORIGIN", e.srv.URL)
 	t.Setenv("BITREFILL_API_ORIGIN", e.srv.URL)
 	t.Setenv("FACILITATOR_ORIGIN", e.srv.URL)
-	t.Setenv("BASE_RPC_URL", e.srv.URL+"/rpc")
+	rpcPath := opts.rpcPath
+	if rpcPath == "" {
+		rpcPath = "/rpc"
+	}
+	t.Setenv("BASE_RPC_URL", e.srv.URL+rpcPath)
 	t.Setenv("SPLIT_ROUTER_ADDRESS", extRouter)
 	t.Setenv("AGENT_REGISTRY_ADDRESS", extRegistry)
 	t.Setenv(responseDirEnv, filepath.Join(e.base, "responses"))
@@ -1043,5 +1062,149 @@ func TestDeliveryWait(t *testing.T) {
 	t.Setenv("BITREFILL_DELIVERY_WAIT", "10m")
 	if d, err := deliveryWait(); err != nil || d != 10*time.Minute {
 		t.Fatalf("10m: %v %v", d, err)
+	}
+}
+
+// ── final-review fix wave ───────────────────────────────────────────────────
+
+const rpcSecret = "SECRETKEY123"
+
+// assertNoRPCSecret fails when the RPC key reaches the output, the error or any outbox file.
+func (e *extEnv) assertNoRPCSecret(out any, err error) {
+	e.t.Helper()
+	raw, _ := json.Marshal(out)
+	blob := string(raw)
+	if err != nil {
+		blob += "\n" + err.Error()
+	}
+	if strings.Contains(blob, rpcSecret) {
+		e.t.Fatalf("RPC key leaked into output/error:\n%s", blob)
+	}
+	files, _ := os.ReadDir(e.outbox())
+	for _, f := range files {
+		b, _ := os.ReadFile(filepath.Join(e.outbox(), f.Name()))
+		if strings.Contains(string(b), rpcSecret) {
+			e.t.Fatalf("RPC key leaked into outbox file %s:\n%s", f.Name(), b)
+		}
+	}
+}
+
+func TestPayExternal_RPCKeyNeverSurfaces(t *testing.T) {
+	t.Run("unreachable before pay", func(t *testing.T) {
+		e := externalPayEnv(t, extOpts{})
+		t.Setenv("BASE_RPC_URL", "http://127.0.0.1:1/rpc/"+rpcSecret)
+		out, err := e.pay(payForProductInput{})
+		if err == nil || !strings.Contains(err.Error(), "nothing was paid") {
+			t.Fatalf("want a nothing-was-paid error, got %v", err)
+		}
+		e.assertNoRPCSecret(out, err)
+		_, gerr := e.getOrder(getBitrefillOrderInput{})
+		e.assertNoRPCSecret(nil, gerr)
+	})
+	t.Run("dies after pay", func(t *testing.T) {
+		e := externalPayEnv(t, extOpts{rpcPath: "/rpc/" + rpcSecret, rpcDeadAfter: true,
+			status: func(*extEnv) string { return pendingStatus }})
+		t.Setenv("BITREFILL_DELIVERY_WAIT", "100ms")
+		out, err := e.pay(payForProductInput{})
+		e.assertNoRPCSecret(out, err)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.PaymentStatus != "unconfirmed" || !strings.Contains(out.ReportError, "payment lookup") {
+			t.Fatalf("the lookup error must surface in report_error: %+v", out)
+		}
+		if en := e.onlyEntry(); !strings.Contains(en.LastError, "payment lookup") {
+			t.Fatalf("entry LastError %q", en.LastError)
+		}
+		gout, gerr := e.getOrder(getBitrefillOrderInput{})
+		e.assertNoRPCSecret(gout, gerr)
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		if gout.ReportError == "" {
+			t.Fatalf("get_bitrefill_order hides the lookup error: %+v", gout)
+		}
+	})
+}
+
+func TestPayExternal_EntryRecordsDeployment(t *testing.T) {
+	e := externalPayEnv(t, extOpts{})
+	if _, err := e.pay(payForProductInput{}); err != nil {
+		t.Fatal(err)
+	}
+	en := e.onlyEntry()
+	if en.Facilitator != e.srv.URL || !common.IsHexAddress(en.Router) || common.HexToAddress(en.Router) != common.HexToAddress(extRouter) {
+		t.Fatalf("entry facilitator %q router %q", en.Facilitator, en.Router)
+	}
+}
+
+func TestPayExternal_ResumeForeignDeploymentRefuses(t *testing.T) {
+	e := externalPayEnv(t, extOpts{})
+	if err := writeOutboxEntry(e.outbox(), outboxEntry{
+		ChainID: 8453, InvoiceID: "other-inv", Payer: e.signer.Address().Hex(), IdempotencyKey: "intent-z",
+		Nonce: "0x" + strings.Repeat("11", 32), State: stateReady, TxHash: extTxHash.Hex(),
+		Facilitator: "https://facilitator.other.example", Router: extRouter,
+		CreatedAt: time.Now(), UpdatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := e.pay(payForProductInput{IdempotencyKey: "intent-z"})
+	if err == nil || !strings.Contains(err.Error(), "nothing was paid") || !strings.Contains(err.Error(), "FACILITATOR_ORIGIN") {
+		t.Fatalf("got %v", err)
+	}
+	if b, _, _, fac := e.counts(); b != 0 || fac != 0 {
+		t.Fatalf("bitrefill %d facilitator %d calls", b, fac)
+	}
+}
+
+// failingKMS signs normally until call failAt, then refuses.
+type failingKMS struct {
+	*fakeKMS
+	failAt int
+}
+
+func (f *failingKMS) Sign(ctx context.Context, in *kms.SignInput, o ...func(*kms.Options)) (*kms.SignOutput, error) {
+	if f.signCalls+1 >= f.failAt {
+		f.signCalls++
+		return nil, errors.New("AccessDeniedException: kms refused")
+	}
+	return f.fakeKMS.Sign(ctx, in, o...)
+}
+
+func TestPayExternal_SignFailureRemovesEntry(t *testing.T) {
+	k, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Call 1 signs the SIWX session; call 2 is the ERC-3009 transfer.
+	api := &failingKMS{fakeKMS: &fakeKMS{keys: map[string]*ecdsa.PrivateKey{"k": k}}, failAt: 2}
+	s, err := newKMSSigner(context.Background(), api, "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := externalPayEnv(t, extOpts{signer: s})
+	_, err = e.pay(payForProductInput{})
+	if err == nil || !strings.Contains(err.Error(), "nothing was paid") {
+		t.Fatalf("want a nothing-was-paid error, got %v", err)
+	}
+	if _, _, paid, _ := e.counts(); paid != 0 {
+		t.Fatal("paid POST sent")
+	}
+	if n := len(e.entries()); n != 0 {
+		t.Fatalf("orphan outbox entries: %d", n)
+	}
+}
+
+func TestPayExternal_NonceDomainSeparatedFromRouter(t *testing.T) {
+	e := externalPayEnv(t, extOpts{})
+	if _, err := e.pay(payForProductInput{IdempotencyKey: "intent-1"}); err != nil {
+		t.Fatal(err)
+	}
+	payer := e.signer.Address()
+	if e.nonce == common.Hash(deriveNonce(payer, "intent-1")) {
+		t.Fatal("external nonce equals the router nonce for the same idempotency_key")
+	}
+	if e.nonce != common.Hash(deriveNonce(payer, "bitrefill:intent-1")) {
+		t.Fatalf("external nonce %s is not derived from \"bitrefill:\"+key", e.nonce.Hex())
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/crypto"
 )
@@ -168,5 +169,42 @@ func TestGetBitrefillOrder_403(t *testing.T) {
 	_, err := e.getOrder(getBitrefillOrderInput{})
 	if err == nil || !strings.Contains(err.Error(), "not the paying wallet") || !strings.Contains(err.Error(), "unpaid") {
 		t.Fatalf("err %v", err)
+	}
+}
+
+// A failed status read must not hide what the outbox knows about the payment.
+func TestGetBitrefillOrder_StatusErrorStillShowsEntry(t *testing.T) {
+	e := externalPayEnv(t, extOpts{status: func(*extEnv) string { return pendingStatus }})
+	t.Setenv("BITREFILL_DELIVERY_WAIT", "100ms")
+	if _, err := e.pay(payForProductInput{}); err != nil {
+		t.Fatal(err)
+	}
+	e.setOpts(func(o *extOpts) { o.statusCode = http.StatusForbidden })
+	out, err := e.getOrder(getBitrefillOrderInput{})
+	if err != nil {
+		t.Fatalf("want output from the outbox entry, got error %v", err)
+	}
+	if out.OrderStatus != "pending" || out.TxHash != extTxHash.Hex() || out.PaymentStatus != "settled" ||
+		out.ReportStatus != "recorded" || !strings.Contains(out.Warning, "unpaid") {
+		t.Fatalf("out %+v", out)
+	}
+}
+
+func TestGetBitrefillOrder_ExpiredUnusedIsNotPaid(t *testing.T) {
+	e := externalPayEnv(t, extOpts{statusCode: http.StatusForbidden})
+	if err := writeOutboxEntry(e.outbox(), outboxEntry{
+		ChainID: 8453, InvoiceID: extInvoice, Payer: e.signer.Address().Hex(),
+		Nonce: "0x" + strings.Repeat("11", 32), State: stateFailed, LastError: expiredUnusedReason,
+		Facilitator: e.srv.URL, Router: extRouter, CreatedAt: time.Now(), UpdatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := e.getOrder(getBitrefillOrderInput{})
+	if err != nil {
+		t.Fatalf("want a not_paid outcome, got error %v", err)
+	}
+	if out.PaymentStatus != "not_paid" || !strings.Contains(out.NextSteps, "Nothing was paid") ||
+		out.ReportStatus != "" || out.TxHash != "" {
+		t.Fatalf("out %+v", out)
 	}
 }

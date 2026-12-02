@@ -34,6 +34,7 @@ const (
 	maxDeliveryWait     = 10 * time.Minute
 	authValidity        = 5 * time.Minute
 	resumedWarning      = "resumed the purchase recorded for this idempotency_key; nothing was paid again"
+	expiredRetryMessage = "the earlier attempt with this idempotency_key paid nothing and expired; retry with a new idempotency_key"
 	reportRetryNote     = "the report is queued and retried on the next pay_for_product or get_bitrefill_order call"
 )
 
@@ -81,9 +82,9 @@ type extPurchase struct {
 }
 
 // newFlushEnv is the outbox environment shared by pay_for_product and get_bitrefill_order.
-func newFlushEnv(dir string, chainID int64, chain paymentChain, facilitator string) flushEnv {
+func newFlushEnv(dir string, chainID int64, chain paymentChain, facilitator string, router common.Address) flushEnv {
 	return flushEnv{
-		dir: dir, chainID: chainID, chain: chain, facilitator: facilitator,
+		dir: dir, chainID: chainID, chain: chain, facilitator: facilitator, router: router,
 		// The report body carries the raw token and the buyer signature: never follow a redirect.
 		http:   &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		keyFor: func(id string) (Signer, error) { return signerKeys.KeyFor(id) },
@@ -133,15 +134,19 @@ func payExternal(ctx context.Context, in payForProductInput, tok decodedAttribut
 	}
 	client, _, err := dialChain(ctx, strconv.FormatInt(chainID, 10))
 	if err != nil {
-		return fail(nothingPaid(err))
+		return fail(nothingPaid(redactRPCErr(err)))
 	}
 	defer client.Close()
 	registry, err := resolveAddress(ctx, chainID, keyAgentRegistry)
 	if err != nil {
-		return fail(nothingPaid(err))
+		return fail(nothingPaid(redactRPCErr(err)))
+	}
+	router, err := resolveAddress(ctx, chainID, keySplitRouter)
+	if err != nil {
+		return fail(nothingPaid(redactRPCErr(err)))
 	}
 	if err := checkAgentController(ctx, client, registry, big.NewInt(agentID), key.Address()); err != nil {
-		return fail(nothingPaid(err))
+		return fail(nothingPaid(redactRPCErr(err)))
 	}
 	dir, err := outboxDir(os.UserHomeDir)
 	if err != nil {
@@ -149,7 +154,7 @@ func payExternal(ctx context.Context, in payForProductInput, tok decodedAttribut
 	}
 	p := &extPurchase{
 		key: key, chainID: chainID, br: br, wait: wait,
-		env: newFlushEnv(dir, chainID, client, facilitator),
+		env: newFlushEnv(dir, chainID, client, facilitator, router),
 	}
 	flushOutbox(ctx, p.env)
 
@@ -193,7 +198,7 @@ func payExternal(ctx context.Context, in payForProductInput, tok decodedAttribut
 	// Step 9: persist, then sign and pay.
 	header, err := p.authorize(ctx, in, agentID, rawToken, inv.InvoiceID, req)
 	if err != nil {
-		return fail(nothingPaid(err))
+		return fail(nothingPaid(redactRPCErr(err)))
 	}
 	res, err := br.pay(ctx, inv.InvoiceID, header)
 	if err != nil {
@@ -207,12 +212,18 @@ func payExternal(ctx context.Context, in payForProductInput, tok decodedAttribut
 	return p.finish(ctx, res.TxHint, time.Now())
 }
 
+// externalNonce is the ERC-3009 nonce for an idempotent Bitrefill purchase. The prefix keeps it
+// apart from the router's deriveNonce, so one key used on both rails never yields the same nonce.
+func externalNonce(payer common.Address, idempotencyKey string) [32]byte {
+	return deriveNonce(payer, "bitrefill:"+idempotencyKey)
+}
+
 // authorize writes the awaiting_tx entry, then returns the signed PAYMENT-SIGNATURE header.
 func (p *extPurchase) authorize(ctx context.Context, in payForProductInput, agentID int64, rawToken, invoiceID string, req x402types.PaymentRequirements) (string, error) {
 	payer := p.key.Address()
 	var nonce [32]byte
 	if strings.TrimSpace(in.IdempotencyKey) != "" {
-		nonce = deriveNonce(payer, in.IdempotencyKey)
+		nonce = externalNonce(payer, in.IdempotencyKey)
 	} else if _, err := rand.Read(nonce[:]); err != nil {
 		return "", fmt.Errorf("generate nonce: %w", err)
 	}
@@ -238,10 +249,22 @@ func (p *extPurchase) authorize(ctx context.Context, in payForProductInput, agen
 		PayTo: common.HexToAddress(req.PayTo).Hex(), BuyerAgentID: agentID, ValidBefore: validBefore,
 		FromBlock: from, CreatedAt: ts, UpdatedAt: ts, State: stateAwaitingTx,
 	}
+	p.env.stamp(&p.entry)
 	if err := writeOutboxEntry(p.env.dir, p.entry); err != nil {
 		return "", fmt.Errorf("record the purchase in the outbox at %s: %v", p.env.dir, err)
 	}
+	header, err := p.signTransfer(ctx, payer, nonceHex, validBefore, req)
+	if err != nil {
+		// No signature left the process: drop the entry so it does not linger as awaiting_tx.
+		if rerr := removeOutboxEntry(p.env.dir, p.chainID, invoiceID); rerr != nil {
+			return "", fmt.Errorf("%w (the outbox entry for invoice %s could not be removed: %v)", err, invoiceID, rerr)
+		}
+		return "", err
+	}
+	return header, nil
+}
 
+func (p *extPurchase) signTransfer(ctx context.Context, payer common.Address, nonceHex string, validBefore int64, req x402types.PaymentRequirements) (string, error) {
 	authz := evm.ExactEIP3009Authorization{
 		From: payer.Hex(), To: common.HexToAddress(req.PayTo).Hex(), Value: req.Amount,
 		ValidAfter: "0", ValidBefore: strconv.FormatInt(validBefore, 10), Nonce: nonceHex,
@@ -271,7 +294,12 @@ func (p *extPurchase) authorize(ctx context.Context, in payForProductInput, agen
 
 func (p *extPurchase) resume(ctx context.Context, prior outboxEntry) (*sdkmcp.CallToolResult, payForProductOutput, error) {
 	if prior.State == stateFailed && prior.LastError == expiredUnusedReason {
-		return nil, payForProductOutput{}, errors.New("the earlier attempt with this idempotency_key paid nothing and expired; retry with a new idempotency_key")
+		return nil, payForProductOutput{}, errors.New(expiredRetryMessage)
+	}
+	if !p.env.owns(prior) {
+		return nil, payForProductOutput{}, fmt.Errorf("the earlier purchase with this idempotency_key (Bitrefill invoice %s) was recorded by a signer "+
+			"with another FACILITATOR_ORIGIN or SplitRouter; only that signer can finish it, so call get_bitrefill_order there. "+
+			"Do not pay again; nothing was paid again", prior.InvoiceID)
 	}
 	s, err := p.br.session(ctx, p.key)
 	if err != nil {
@@ -283,9 +311,11 @@ func (p *extPurchase) resume(ctx context.Context, prior outboxEntry) (*sdkmcp.Ca
 	return p.finish(ctx, common.Hash{}, time.Now())
 }
 
+// persist saves p.entry. If the stored entry moved on meanwhile (a concurrent get_bitrefill_order
+// reported it), p.entry takes the stored state instead.
 func (p *extPurchase) persist() {
 	p.entry.UpdatedAt = time.Now().UTC()
-	if err := writeOutboxEntry(p.env.dir, p.entry); err != nil {
+	if _, err := updateOutboxEntry(p.env.dir, &p.entry); err != nil {
 		p.addWarning("could not update the outbox entry: " + shortErr(err))
 	}
 }
@@ -307,9 +337,13 @@ func (p *extPurchase) finish(ctx context.Context, hint common.Hash, acceptedAt t
 		if err != nil {
 			return nil, payForProductOutput{}, mayHaveMoved(e.InvoiceID, err.Error())
 		}
-		h, found, err := awaitPaymentTx(ctx, p.env.chain, common.HexToAddress(e.Payer), nonce, e.FromBlock, hint, txLookupBudget)
+		h, found, lookupErr, err := awaitPaymentTx(ctx, p.env.chain, common.HexToAddress(e.Payer), nonce, e.FromBlock, hint, txLookupBudget)
 		if err != nil {
 			return nil, payForProductOutput{}, mayHaveMoved(e.InvoiceID, "payment lookup: "+shortErr(err))
+		}
+		if !found && lookupErr != "" {
+			e.LastError = "payment lookup: " + lookupErr
+			p.persist()
 		}
 		if found {
 			e.TxHash = h.Hex()
@@ -363,10 +397,14 @@ func (p *extPurchase) fillOutput() {
 	o.AmountUSDC = e.AmountUSDC
 	o.TxHash = e.TxHash
 	// An empty State means get_bitrefill_order found no outbox entry: nothing is known about the payment.
+	notPaid := e.State == stateFailed && e.LastError == expiredUnusedReason
 	if e.State != "" {
 		o.PaymentStatus = "settled"
 		if e.TxHash == "" {
 			o.PaymentStatus = "unconfirmed"
+		}
+		if notPaid {
+			o.PaymentStatus = "not_paid"
 		}
 	}
 	order := "pending"
@@ -395,7 +433,9 @@ func (p *extPurchase) fillOutput() {
 	case stateDone:
 		o.ReportStatus, o.PurchaseID, o.PriceFlagged = "recorded", e.PurchaseID, e.PriceFlagged
 	case stateFailed:
-		o.ReportStatus, o.ReportError = "rejected", e.LastError
+		if !notPaid {
+			o.ReportStatus, o.ReportError = "rejected", e.LastError
+		}
 	case stateReady:
 		o.ReportStatus, o.ReportError = "queued", joinReason(e.LastError, reportRetryNote)
 	case stateAwaitingTx:
@@ -410,6 +450,10 @@ func (p *extPurchase) fillOutput() {
 	if o.PaymentStatus == "unconfirmed" {
 		o.NextSteps = "The payment tx was not found on-chain yet. Call get_bitrefill_order with invoice_id " + e.InvoiceID +
 			" and the same agent_id to finish the lookup and send the purchase report. " + o.NextSteps
+	}
+	if notPaid {
+		o.NextSteps = "Nothing was paid for Bitrefill invoice " + e.InvoiceID + ": the payment authorization expired unused, " +
+			"so Bitrefill will not deliver this order. To buy the product, call pay_for_product again with a new idempotency_key."
 	}
 }
 

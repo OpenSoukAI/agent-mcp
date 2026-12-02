@@ -33,12 +33,13 @@ type getBitrefillOrderOutput struct {
 	ResponseFile      string `json:"response_file,omitempty"`
 	ResponseFileError string `json:"response_file_error,omitempty"`
 	TxHash            string `json:"tx_hash,omitempty"`
-	PaymentStatus     string `json:"payment_status,omitempty"` // settled | unconfirmed
+	PaymentStatus     string `json:"payment_status,omitempty"` // settled | unconfirmed | not_paid
 	ReportStatus      string `json:"report_status,omitempty"`  // recorded | queued | rejected
 	PurchaseID        string `json:"purchase_id,omitempty"`
 	PriceFlagged      *bool  `json:"price_flagged,omitempty"`
 	ReportError       string `json:"report_error,omitempty"`
 	NextSteps         string `json:"next_steps,omitempty"`
+	Warning           string `json:"warning,omitempty"`
 }
 
 func handleGetBitrefillOrder(ctx context.Context, _ *sdkmcp.CallToolRequest, in getBitrefillOrderInput) (*sdkmcp.CallToolResult, getBitrefillOrderOutput, error) {
@@ -75,15 +76,20 @@ func handleGetBitrefillOrder(ctx context.Context, _ *sdkmcp.CallToolRequest, in 
 	}
 	client, _, err := dialChain(ctx, chainStr)
 	if err != nil {
-		return fail(err)
+		return fail(redactRPCErr(err))
 	}
 	defer client.Close()
+	router, err := resolveAddress(ctx, chainID, keySplitRouter)
+	if err != nil {
+		return fail(redactRPCErr(err))
+	}
 	dir, err := outboxDir(os.UserHomeDir)
 	if err != nil {
 		return fail(err)
 	}
-	p := &extPurchase{key: key, chainID: chainID, br: br, env: newFlushEnv(dir, chainID, client, facilitator)}
+	p := &extPurchase{key: key, chainID: chainID, br: br, env: newFlushEnv(dir, chainID, client, facilitator, router)}
 	var before outboxState
+	var warning string
 	if prior, ok, _ := readOutboxEntry(dir, chainID, in.InvoiceID); ok {
 		before = prior.State
 	}
@@ -98,6 +104,9 @@ func handleGetBitrefillOrder(ctx context.Context, _ *sdkmcp.CallToolRequest, in 
 			return fail(fmt.Errorf("invoice %s was paid by wallet %s, but agent_id %q resolves to wallet %s; use the agent_id the purchase was made with",
 				in.InvoiceID, entry.Payer, in.AgentID, key.Address().Hex()))
 		}
+		if !p.env.owns(entry) {
+			warning = "this purchase was recorded by a signer with another FACILITATOR_ORIGIN or SplitRouter; only that signer sends its purchase report"
+		}
 		// The flush moves an entry one step; a payment it just found gets its report sent now.
 		if before == stateAwaitingTx && entry.State == stateReady {
 			advanceEntry(ctx, p.env, &entry)
@@ -107,14 +116,18 @@ func handleGetBitrefillOrder(ctx context.Context, _ *sdkmcp.CallToolRequest, in 
 		p.entry = outboxEntry{InvoiceID: in.InvoiceID}
 	}
 
-	if p.session, err = br.session(ctx, key); err != nil {
-		return fail(err)
+	// An authorization that expired unused paid nothing: there is no order to fetch.
+	notPaid := found && p.entry.State == stateFailed && p.entry.LastError == expiredUnusedReason
+	if !notPaid {
+		err := p.readStatus(ctx, key)
+		if err != nil && !found {
+			return fail(err)
+		}
+		// With an entry, the outbox still knows the payment and report state: show it.
+		if err != nil {
+			warning = joinWarning(warning, "could not read the Bitrefill order status ("+shortErr(err)+"); call get_bitrefill_order again later")
+		}
 	}
-	st, body, err := br.status(ctx, p.session, in.InvoiceID)
-	if err != nil {
-		return fail(err)
-	}
-	p.status, p.statusBody = st, body
 	p.fillOutput()
 	o := p.out
 	return nil, getBitrefillOrderOutput{
@@ -123,6 +136,27 @@ func handleGetBitrefillOrder(ctx context.Context, _ *sdkmcp.CallToolRequest, in 
 		ResponseFile: o.ResponseFile, ResponseFileError: o.ResponseFileError,
 		TxHash: o.TxHash, PaymentStatus: o.PaymentStatus, ReportStatus: o.ReportStatus,
 		PurchaseID: o.PurchaseID, PriceFlagged: o.PriceFlagged, ReportError: o.ReportError,
-		NextSteps: o.NextSteps,
+		NextSteps: o.NextSteps, Warning: warning,
 	}, nil
+}
+
+func (p *extPurchase) readStatus(ctx context.Context, key Signer) error {
+	s, err := p.br.session(ctx, key)
+	if err != nil {
+		return err
+	}
+	p.session = s
+	st, body, err := p.br.status(ctx, s, p.entry.InvoiceID)
+	if err != nil {
+		return err
+	}
+	p.status, p.statusBody = st, body
+	return nil
+}
+
+func joinWarning(a, b string) string {
+	if a == "" {
+		return b
+	}
+	return a + "; " + b
 }

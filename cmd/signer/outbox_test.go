@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -263,5 +264,62 @@ func TestFindByIdempotencyKey_FailsClosedOnUnreadableEntries(t *testing.T) {
 	writeOutboxEntry(dir, e)
 	if got, ok, err := findByIdempotencyKey(dir, 8453, payer, "key-1"); err != nil || !ok || got.InvoiceID != "a" {
 		t.Fatalf("match beside corrupt file: %+v %v %v", got, ok, err)
+	}
+}
+
+// Two writers in one process (get_bitrefill_order while pay_for_product waits) must not collide.
+func TestWriteOutboxEntry_ConcurrentWriters(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "outbox")
+	var wg sync.WaitGroup
+	errs := make(chan error, 64)
+	for i := 0; i < 64; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			e := testEntry("same")
+			e.Attempts = i
+			if err := writeOutboxEntry(dir, e); err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent write: %v", err)
+	}
+	es, lerrs := listOutbox(dir)
+	if len(es) != 1 || len(lerrs) != 0 {
+		t.Fatalf("entries %d errs %v", len(es), lerrs)
+	}
+	ents, _ := os.ReadDir(dir)
+	if len(ents) != 1 {
+		t.Fatalf("leftover files: %d", len(ents))
+	}
+}
+
+// A writer holding a stale copy must not overwrite a newer state.
+func TestUpdateOutboxEntry_StaleCopyDoesNotRegress(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "outbox")
+	if err := writeOutboxEntry(dir, testEntry("a")); err != nil {
+		t.Fatal(err)
+	}
+	a, _, _ := readOutboxEntry(dir, 8453, "a")
+	b := a
+	a.State = stateDone
+	if ok, err := updateOutboxEntry(dir, &a); err != nil || !ok {
+		t.Fatalf("first update: %v %v", ok, err)
+	}
+	b.Attempts++
+	b.LastError = "http 503"
+	if ok, err := updateOutboxEntry(dir, &b); err != nil || ok {
+		t.Fatalf("stale update applied: %v %v", ok, err)
+	}
+	if b.State != stateDone {
+		t.Fatalf("stale copy not reloaded: %+v", b)
+	}
+	got, _, _ := readOutboxEntry(dir, 8453, "a")
+	if got.State != stateDone || got.Attempts != 0 {
+		t.Fatalf("on disk %+v", got)
 	}
 }
