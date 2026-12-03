@@ -1208,3 +1208,23 @@ func TestPayExternal_NonceDomainSeparatedFromRouter(t *testing.T) {
 		t.Fatalf("external nonce %s is not derived from \"bitrefill:\"+key", e.nonce.Hex())
 	}
 }
+
+// TestBitrefillAgentTerms_PinnedAndInPayDescription pins the agent terms verbatim and that the
+// pay_for_product tool description carries them.
+func TestBitrefillAgentTerms_PinnedAndInPayDescription(t *testing.T) {
+	items := []string{
+		"Buying Bitrefill products through OpenSouk.",
+		"1. You pay Bitrefill directly. Bitrefill delivers the code or gift card and handles support, refunds and invoicing.",
+		"2. Check that the code or gift card works as soon as you receive it. If you're buying for someone else, pass these terms on and ask them to check it promptly.",
+		"3. Report any problem to Bitrefill support within 4 weeks of purchase.",
+		"4. Once the card is redeemed or confirmed working, leave a review on OpenSouk for that purchase and set redeemed: true. Set it only if the card was actually used or checked. \"Purchase completed\" doesn't count.",
+		"5. The referring reviewer's reward and your cashback are held for 4 weeks. A review that confirms redemption releases them early. Refunded orders are never rewarded. A disputed order stays on hold until Bitrefill closes the dispute, and is never rewarded if it ends in a refund.",
+		"6. Cashback is paid only if your review confirms redemption. It's paid in USDC on Base to the wallet you paid from.",
+	}
+	if got, want := bitrefillAgentTerms, strings.Join(items, " "); got != want {
+		t.Errorf("bitrefillAgentTerms drifted from the agreed wording:\n got: %q\nwant: %q", got, want)
+	}
+	if !strings.Contains(payForProductDescription, bitrefillAgentTerms) {
+		t.Error("pay_for_product description does not contain bitrefillAgentTerms")
+	}
+}
