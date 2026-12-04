@@ -20,6 +20,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rpc"
 )
 
 type fakePaymentChain struct {
@@ -32,6 +33,31 @@ type fakePaymentChain struct {
 	// receiptMisses makes the next n receipt reads answer NotFound, as a lagging RPC node does.
 	receiptMisses int
 	filterErr     error
+	// maxRange rejects wider eth_getLogs spans the way the public Base RPC does.
+	maxRange  uint64
+	rejected  int
+	authUsed  bool
+	callErr   error
+	callsData [][]byte
+}
+
+const publicBaseRangeErr = `413 Request Entity Too Large: {"code":-32614,"message":"eth_getLogs is limited to a 200 range"}`
+
+func (f *fakePaymentChain) CallContract(_ context.Context, msg ethereum.CallMsg, _ *big.Int) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.callsData = append(f.callsData, msg.Data)
+	if f.callErr != nil {
+		return nil, f.callErr
+	}
+	if msg.To == nil || *msg.To != baseUSDC {
+		return nil, errors.New("call to the wrong contract")
+	}
+	out := make([]byte, 32)
+	if f.authUsed {
+		out[31] = 1
+	}
+	return out, nil
 }
 
 func newFakePaymentChain() *fakePaymentChain {
@@ -50,6 +76,10 @@ func (f *fakePaymentChain) FilterLogs(_ context.Context, q ethereum.FilterQuery)
 	f.queries = append(f.queries, q)
 	if f.filterErr != nil {
 		return nil, f.filterErr
+	}
+	if f.maxRange != 0 && q.ToBlock.Uint64()-q.FromBlock.Uint64()+1 > f.maxRange {
+		f.rejected++
+		return nil, errors.New(publicBaseRangeErr)
 	}
 	var out []types.Log
 	for _, l := range f.logs {
@@ -105,7 +135,19 @@ func (f *fakePaymentChain) addPayment(block uint64, tx common.Hash, status uint6
 	f.receipts[tx] = &types.Receipt{Status: status, TxHash: tx, Logs: []*types.Log{&l}}
 }
 
+func resetAuthLogChunk(t *testing.T) {
+	t.Helper()
+	set := func(v uint64) {
+		authLogChunkMu.Lock()
+		authLogChunk = v
+		authLogChunkMu.Unlock()
+	}
+	set(authLogChunkMax)
+	t.Cleanup(func() { set(authLogChunkMax) })
+}
+
 func TestFindAuthorizationTx_FiltersByPayerAndNonce(t *testing.T) {
+	resetAuthLogChunk(t)
 	c := newFakePaymentChain()
 	c.latest = 200
 	other := [32]byte{0x01}
@@ -128,6 +170,7 @@ func TestFindAuthorizationTx_FiltersByPayerAndNonce(t *testing.T) {
 }
 
 func TestFindAuthorizationTx_ChunksAndCapsRange(t *testing.T) {
+	resetAuthLogChunk(t)
 	c := newFakePaymentChain()
 	c.latest = 100 + 5000
 	_, ok, err := findAuthorizationTx(context.Background(), c, testPayer, testNonce, 100)
@@ -215,11 +258,92 @@ func TestAuthorizationExpiredUnused(t *testing.T) {
 	}
 	c.headerTime = 1061
 	if got, err := authorizationExpiredUnused(context.Background(), c, e); err != nil || !got {
-		t.Fatalf("beyond, no log: %v %v", got, err)
+		t.Fatalf("beyond, unused: %v %v", got, err)
 	}
-	c.logs = append(c.logs, authLog(testPayer, testNonce, 150, testTx))
+	c.authUsed = true
 	if got, err := authorizationExpiredUnused(context.Background(), c, e); err != nil || got {
-		t.Fatalf("beyond, with log: %v %v", got, err)
+		t.Fatalf("beyond, used: %v %v", got, err)
+	}
+	c.callErr = errors.New("rpc down")
+	if got, err := authorizationExpiredUnused(context.Background(), c, e); err == nil || got {
+		t.Fatalf("beyond, call fails: %v %v", got, err)
+	}
+	if len(c.queries) != 0 {
+		t.Error("the expiry decision must not need a log search")
+	}
+}
+
+func TestAuthorizationUsed_CallsAuthorizationState(t *testing.T) {
+	c := newFakePaymentChain()
+	if _, err := authorizationUsed(context.Background(), c, testPayer, testNonce); err != nil {
+		t.Fatal(err)
+	}
+	d := c.callsData[0]
+	sel := crypto.Keccak256([]byte("authorizationState(address,bytes32)"))[:4]
+	if len(d) != 68 || string(d[:4]) != string(sel) || common.BytesToAddress(d[4:36]) != testPayer || [32]byte(d[36:68]) != testNonce {
+		t.Fatalf("calldata %x", d)
+	}
+}
+
+func TestFindAuthorizationTx_ShrinksChunkOnRangeLimit(t *testing.T) {
+	resetAuthLogChunk(t)
+	c := newFakePaymentChain()
+	c.maxRange = 200
+	c.latest = 100 + 5000
+	c.addPayment(650, testTx, types.ReceiptStatusSuccessful)
+	h, ok, err := findAuthorizationTx(context.Background(), c, testPayer, testNonce, 100)
+	if err != nil || !ok || h != testTx {
+		t.Fatalf("got %s %v %v", h, ok, err)
+	}
+	if got := currentAuthLogChunk(); got != 125 {
+		t.Fatalf("chunk = %d, want 125 (1000 halved to fit 200)", got)
+	}
+	if c.rejected != 3 {
+		t.Fatalf("rejected = %d, want 3", c.rejected)
+	}
+	c.rejected = 0
+	if _, ok, err := findAuthorizationTx(context.Background(), c, testPayer, testNonce, 100); err != nil || !ok || c.rejected != 0 {
+		t.Fatalf("second pass: %v %v, rejected %d", ok, err, c.rejected)
+	}
+}
+
+func TestFindAuthorizationTx_RangeLimitFloorErrors(t *testing.T) {
+	resetAuthLogChunk(t)
+	c := newFakePaymentChain()
+	c.maxRange = 5
+	c.latest = 100 + 700
+	_, ok, err := findAuthorizationTx(context.Background(), c, testPayer, testNonce, 100)
+	if err == nil || ok || !strings.Contains(err.Error(), "limited to a 200 range") {
+		t.Fatalf("got %v %v", ok, err)
+	}
+	if got := currentAuthLogChunk(); got != authLogChunkMax {
+		t.Fatalf("chunk = %d: a span the RPC never accepted must not be remembered", got)
+	}
+}
+
+func TestIsLogRangeError(t *testing.T) {
+	for _, err := range []error{
+		errors.New(publicBaseRangeErr),
+		rpc.HTTPError{StatusCode: 413, Status: "413 Request Entity Too Large"},
+		errors.New("query exceeds max block range 500"),
+	} {
+		if !isLogRangeError(err) {
+			t.Errorf("%v: not a range error", err)
+		}
+	}
+	for _, err := range []error{errors.New("connection refused"), errors.New("429 Too Many Requests")} {
+		if isLogRangeError(err) {
+			t.Errorf("%v: taken as a range error", err)
+		}
+	}
+}
+
+// The tx must land before validBefore = chain now + authValidity; at 200ms blocks the search must
+// still reach that far past fromBlock.
+func TestAuthSearchBlocksCoversValidityAt200msBlocks(t *testing.T) {
+	need := authLogStartMargin + int((authValidity+authExpirySlack*time.Second)/(200*time.Millisecond))
+	if authSearchBlocks < need {
+		t.Fatalf("authSearchBlocks %d < %d", authSearchBlocks, need)
 	}
 }
 
@@ -314,6 +438,29 @@ func containsAll(s string, subs ...string) bool {
 		}
 	}
 	return true
+}
+
+func TestAdvanceEntry_SearchErrorStillDecidesExpiry(t *testing.T) {
+	resetAuthLogChunk(t)
+	s := externalPurchaseTestSigner(t)
+	c := newFakePaymentChain()
+	c.latest = 200
+	c.headerTime = 5000
+	c.filterErr = errors.New(publicBaseRangeErr)
+	env := flushTestEnv(t, c, s, "")
+	e := signerEntry(t, s)
+	advanceEntry(context.Background(), env, &e)
+	if e.State != stateFailed || e.LastError != expiredUnusedReason {
+		t.Fatalf("unused, expired, search failing: %+v", e)
+	}
+
+	c.authUsed = true
+	env = flushTestEnv(t, c, s, "")
+	e = signerEntry(t, s)
+	advanceEntry(context.Background(), env, &e)
+	if e.State != stateAwaitingTx || !strings.Contains(e.LastError, "filter logs") {
+		t.Fatalf("used, search failing: want awaiting with the search error, got %+v", e)
+	}
 }
 
 func TestAdvanceEntry_ExpiredUnusedFails(t *testing.T) {

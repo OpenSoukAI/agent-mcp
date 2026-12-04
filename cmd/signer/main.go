@@ -707,7 +707,7 @@ type payForProductInput struct {
 	// the merchant's LIVE price exceeds it — so a price rise after an intent was queued cannot
 	// overspend past the confirmed budget. The runner passes the intent payload's max_amount.
 	// Omit for no cap (unchanged behaviour).
-	MaxAmount string `json:"max_amount,omitempty"`
+	MaxAmount string `json:"max_amount,omitempty" jsonschema:"Optional spending cap in USDC base units (6 decimals: 5.25 USDC is 5250000, 1 USDC is 1000000), as a decimal integer string. The tool refuses if the live price is above it. Omit for no cap."`
 	// Idempotency key for at-most-once execution. When set, the ERC-3009 nonce is
 	// derived deterministically from (payer ‖ idempotency_key) instead of random, so a retry of
 	// the SAME purchase reuses the nonce and the second receiveWithAuthorization reverts — the
@@ -848,7 +848,7 @@ func enforceMaxAmount(live, max string) error {
 		return fmt.Errorf("invalid max_amount %q", max)
 	}
 	if liveBig.Cmp(maxBig) > 0 {
-		return fmt.Errorf("live price %s exceeds approved max_amount %s", liveBig, maxBig)
+		return fmt.Errorf("live price %s exceeds approved max_amount %s (both in USDC base units, 6 decimals: 1 USDC = 1000000)", liveBig, maxBig)
 	}
 	return nil
 }

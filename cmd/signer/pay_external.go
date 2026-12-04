@@ -73,6 +73,7 @@ type extPurchase struct {
 	chainID    int64
 	br         *bitrefillClient
 	session    string
+	reauthed   bool
 	env        flushEnv
 	wait       time.Duration
 	entry      outboxEntry
@@ -173,7 +174,12 @@ func payExternal(ctx context.Context, in payForProductInput, tok decodedAttribut
 	if p.session, err = br.session(ctx, key); err != nil {
 		return fail(nothingPaid(err))
 	}
-	inv, err := br.createInvoice(ctx, p.session, settlement.ProductSlug, settlement.PackageValue, settlement.AffiliateID)
+	var inv bitrefillInvoice
+	err = p.withSession(ctx, func(token string) error {
+		var cerr error
+		inv, cerr = br.createInvoice(ctx, token, settlement.ProductSlug, settlement.PackageValue, settlement.AffiliateID)
+		return cerr
+	})
 	if err != nil {
 		return fail(nothingPaid(err))
 	}
@@ -210,6 +216,23 @@ func payExternal(ctx context.Context, in payForProductInput, tok decodedAttribut
 	}
 	p.out.LatencyMS = res.LatencyMS
 	return p.finish(ctx, res.TxHint, time.Now())
+}
+
+// withSession runs call with the session token. On a 401 it signs in again and retries once, at
+// most once per tool call. Only for invoice create and status reads: pay carries no session token.
+func (p *extPurchase) withSession(ctx context.Context, call func(token string) error) error {
+	err := call(p.session)
+	if !isBitrefillUnauthorized(err) || p.reauthed {
+		return err
+	}
+	p.reauthed = true
+	p.br.dropSession(p.key, p.session)
+	s, serr := p.br.session(ctx, p.key)
+	if serr != nil {
+		return fmt.Errorf("%w; signing in again failed: %w", err, serr)
+	}
+	p.session = s
+	return call(s)
 }
 
 // externalNonce is the ERC-3009 nonce for an idempotent Bitrefill purchase. The prefix keeps it
@@ -368,11 +391,16 @@ func (p *extPurchase) deliver(ctx context.Context, acceptedAt time.Time) {
 	var lastReport time.Time
 	for {
 		if p.entry.State == stateReady && (lastReport.IsZero() || time.Since(lastReport) >= reportRetryInterval) {
-			applyReport(&p.entry, sendReport(ctx, p.env.http, p.env.facilitator, p.entry), time.Now().UTC())
-			p.persist()
+			p.report(ctx, lastReport.IsZero())
 			lastReport = time.Now()
 		}
-		if st, body, err := p.br.status(ctx, p.session, p.entry.InvoiceID); err == nil {
+		var st bitrefillStatus
+		var body []byte
+		if err := p.withSession(ctx, func(token string) error {
+			var serr error
+			st, body, serr = p.br.status(ctx, token, p.entry.InvoiceID)
+			return serr
+		}); err == nil {
 			p.status, p.statusBody = st, body
 			if st.orderStatus() != "pending" {
 				return
@@ -387,6 +415,33 @@ func (p *extPurchase) deliver(ctx context.Context, acceptedAt time.Time) {
 			return
 		case <-time.After(min(deliveryPollInterval, left)):
 		}
+	}
+}
+
+// report sends the purchase report. On the first send, a 503 (payment not yet confirmed enough
+// for the facilitator) is retried once after its Retry-After.
+func (p *extPurchase) report(ctx context.Context, first bool) {
+	r := sendReport(ctx, p.env.http, p.env.facilitator, p.entry)
+	applyReport(&p.entry, r, time.Now().UTC())
+	p.persist()
+	if !first || !r.Unconfirmed {
+		return
+	}
+	if p.entry.State != stateReady || reportRetrySleep(ctx, r.RetryAfter) != nil {
+		return
+	}
+	applyReport(&p.entry, sendReport(ctx, p.env.http, p.env.facilitator, p.entry), time.Now().UTC())
+	p.persist()
+}
+
+var reportRetrySleep = func(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
 	}
 }
 

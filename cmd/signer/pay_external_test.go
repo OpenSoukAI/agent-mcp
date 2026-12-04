@@ -109,6 +109,9 @@ type extOpts struct {
 	inspectOnPaid func(e *extEnv)
 	rpcPath       string // BASE_RPC_URL path; default /rpc
 	rpcDeadAfter  bool   // once paid, the RPC drops every connection
+	facRetryAfter string // Retry-After on a facilitator 503
+	create401     int    // invoice creates answered 401 before the normal reply; -1 always
+	status401     int    // status reads answered 401 before the normal reply; -1 always
 }
 
 type extEnv struct {
@@ -130,6 +133,24 @@ type extEnv struct {
 	nonce                                        common.Hash
 	paid                                         bool
 	facBodies                                    []map[string]any
+	signIns                                      int
+	create401Left, status401Left                 int
+	sleeps                                       []time.Duration
+}
+
+// unauthorized answers 401 while *left is nonzero; -1 never runs out.
+func (e *extEnv) unauthorized(w http.ResponseWriter, left *int) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if *left == 0 {
+		return false
+	}
+	if *left > 0 {
+		*left--
+	}
+	w.WriteHeader(http.StatusUnauthorized)
+	_, _ = w.Write([]byte(`{"error_code":"UNAUTHORIZED"}`))
+	return true
 }
 
 func (e *extEnv) outbox() string { return filepath.Join(e.base, "outbox") }
@@ -200,12 +221,18 @@ func externalPayEnv(t *testing.T, opts extOpts) *extEnv {
 				_, _ = w.Write(brRewrite(brFixture(t, "connect-402.json"), e.srv))
 				return
 			}
+			e.mu.Lock()
+			e.signIns++
+			e.mu.Unlock()
 			_, _ = w.Write([]byte(`{"token":"` + extSession + `","expires_in":7200}`))
 		case r.URL.Path == "/x402/invoice/create":
 			e.mu.Lock()
 			e.creates++
 			e.createHeaders = r.Header.Clone()
 			e.mu.Unlock()
+			if e.unauthorized(w, &e.create401Left) {
+				return
+			}
 			if opts.createStatus != 0 && opts.createStatus != http.StatusOK {
 				w.WriteHeader(opts.createStatus)
 				_, _ = w.Write([]byte(opts.createBody))
@@ -251,6 +278,9 @@ func externalPayEnv(t *testing.T, opts extOpts) *extEnv {
 			e.mu.Lock()
 			e.statusCalls++
 			e.mu.Unlock()
+			if e.unauthorized(w, &e.status401Left) {
+				return
+			}
 			if opts.statusCode != 0 {
 				w.WriteHeader(opts.statusCode)
 				return
@@ -271,6 +301,9 @@ func externalPayEnv(t *testing.T, opts extOpts) *extEnv {
 			st, body := http.StatusOK, `{"status":"recorded","purchaseId":17,"priceFlagged":false}`
 			if opts.facilitator != nil {
 				st, body = opts.facilitator(n)
+			}
+			if st == http.StatusServiceUnavailable && opts.facRetryAfter != "" {
+				w.Header().Set("Retry-After", opts.facRetryAfter)
 			}
 			w.WriteHeader(st)
 			_, _ = w.Write([]byte(body))
@@ -326,6 +359,13 @@ func externalPayEnv(t *testing.T, opts extOpts) *extEnv {
 	t.Setenv("BITREFILL_DELIVERY_WAIT", "2s")
 
 	resetExtGlobals(t)
+	e.create401Left, e.status401Left = opts.create401, opts.status401
+	reportRetrySleep = func(ctx context.Context, d time.Duration) error {
+		e.mu.Lock()
+		e.sleeps = append(e.sleeps, d)
+		e.mu.Unlock()
+		return ctx.Err()
+	}
 	prev := signerKeys
 	signerKeys = &keystore{fallback: opts.signer}
 	t.Cleanup(func() { signerKeys = prev })
@@ -349,9 +389,12 @@ func resetExtGlobals(t *testing.T) {
 	reset()
 	orig := signerSpendPolicy
 	signerSpendPolicy = spendPolicy{}
+	origSleep := reportRetrySleep
+	resetAuthLogChunk(t)
 	t.Cleanup(func() {
 		reset()
 		signerSpendPolicy = orig
+		reportRetrySleep = origSleep
 		authLogPollInterval, txLookupBudget, outboxFlushBudget, deliveryPollInterval, reportRetryInterval = pa, tb, fb, dp, rr
 	})
 }
@@ -875,8 +918,129 @@ func TestPayExternal_ReportQueuedOn503(t *testing.T) {
 	if out.ReportStatus != "queued" || !strings.Contains(out.ReportError, "retr") {
 		t.Fatalf("report %q %q", out.ReportStatus, out.ReportError)
 	}
-	if en := e.onlyEntry(); en.State != stateReady {
-		t.Fatalf("state %s", en.State)
+	if en := e.onlyEntry(); en.State != stateReady || en.Attempts != 2 {
+		t.Fatalf("state %s attempts %d", en.State, en.Attempts)
+	}
+	if _, _, _, fac := e.counts(); fac != 2 || len(e.sleeps) != 1 || e.sleeps[0] != 15*time.Second {
+		t.Fatalf("facilitator calls %d, sleeps %v: want one retry after the default 15s", fac, e.sleeps)
+	}
+}
+
+func TestPayExternal_Report503RetriedOnceThenRecorded(t *testing.T) {
+	e := externalPayEnv(t, extOpts{facRetryAfter: "7", facilitator: func(n int) (int, string) {
+		if n == 1 {
+			return http.StatusServiceUnavailable, `transaction not found or not yet confirmed, retry`
+		}
+		return http.StatusOK, `{"status":"recorded","purchaseId":17}`
+	}})
+	out, err := e.pay(payForProductInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ReportStatus != "recorded" || out.PurchaseID != "17" || out.ReportError != "" {
+		t.Fatalf("out %+v", out)
+	}
+	if _, _, _, fac := e.counts(); fac != 2 || len(e.sleeps) != 1 || e.sleeps[0] != 7*time.Second {
+		t.Fatalf("facilitator calls %d, sleeps %v", fac, e.sleeps)
+	}
+}
+
+func TestPayExternal_Report503NoRetryWhenCanceled(t *testing.T) {
+	e := externalPayEnv(t, extOpts{facilitator: func(int) (int, string) { return http.StatusServiceUnavailable, `{}` }})
+	reportRetrySleep = func(context.Context, time.Duration) error { return context.Canceled }
+	out, err := e.pay(payForProductInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, fac := e.counts(); fac != 1 || out.ReportStatus != "queued" {
+		t.Fatalf("facilitator calls %d, report %q", fac, out.ReportStatus)
+	}
+}
+
+func TestReportRetryAfter(t *testing.T) {
+	for h, want := range map[string]time.Duration{
+		"": 15 * time.Second, "junk": 15 * time.Second, "-3": 15 * time.Second,
+		"5": 5 * time.Second, " 15 ": 15 * time.Second, "60": 20 * time.Second, "0": 0,
+	} {
+		if got := reportRetryAfter(h); got != want {
+			t.Errorf("Retry-After %q = %s, want %s", h, got, want)
+		}
+	}
+}
+
+func TestReportRetrySleep_HonorsCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	if err := reportRetrySleep(ctx, time.Hour); err == nil || time.Since(start) > time.Second {
+		t.Fatalf("err %v after %s", err, time.Since(start))
+	}
+}
+
+func TestPayExternal_CreateInvoice401SignsInAgain(t *testing.T) {
+	e := externalPayEnv(t, extOpts{create401: 1})
+	out, err := e.pay(payForProductInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ReportStatus != "recorded" || out.OrderStatus != "delivered" {
+		t.Fatalf("out %+v", out)
+	}
+	if _, creates, paid, _ := e.counts(); creates != 2 || paid != 1 || e.signIns != 2 {
+		t.Fatalf("creates %d paid %d sign-ins %d", creates, paid, e.signIns)
+	}
+}
+
+func TestPayExternal_CreateInvoice401AfterReauthFails(t *testing.T) {
+	e := externalPayEnv(t, extOpts{create401: -1})
+	_, err := e.pay(payForProductInput{})
+	if err == nil || !strings.Contains(err.Error(), "HTTP 401 (UNAUTHORIZED)") || !strings.Contains(err.Error(), "nothing was paid") {
+		t.Fatalf("err %v", err)
+	}
+	if _, creates, paid, _ := e.counts(); creates != 2 || paid != 0 || e.signIns != 2 {
+		t.Fatalf("creates %d paid %d sign-ins %d", creates, paid, e.signIns)
+	}
+}
+
+func TestPayExternal_StaleCachedSessionRecovers(t *testing.T) {
+	e := externalPayEnv(t, extOpts{create401: 1})
+	k := e.srv.URL + "|" + e.signer.Address().Hex()
+	bitrefillSessionMu.Lock()
+	bitrefillSessions[k] = bitrefillSession{token: "stale", expires: time.Now().Add(time.Hour)}
+	bitrefillSessionMu.Unlock()
+	if _, err := e.pay(payForProductInput{}); err != nil {
+		t.Fatal(err)
+	}
+	bitrefillSessionMu.Lock()
+	got := bitrefillSessions[k].token
+	bitrefillSessionMu.Unlock()
+	if got != extSession || e.signIns != 1 {
+		t.Fatalf("cached %q, sign-ins %d", got, e.signIns)
+	}
+}
+
+func TestPayExternal_Status401ReauthsOnceOnly(t *testing.T) {
+	e := externalPayEnv(t, extOpts{status401: -1})
+	out, err := e.pay(payForProductInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.OrderStatus != "pending" || out.PaymentStatus != "settled" {
+		t.Fatalf("out %+v", out)
+	}
+	if e.signIns != 2 {
+		t.Fatalf("sign-ins %d: want one re-auth per call, not one per poll", e.signIns)
+	}
+}
+
+func TestPayExternal_Pay401IsNotRetried(t *testing.T) {
+	e := externalPayEnv(t, extOpts{payStatus: http.StatusUnauthorized})
+	_, err := e.pay(payForProductInput{})
+	if err == nil || !strings.Contains(err.Error(), "may have moved") {
+		t.Fatalf("err %v", err)
+	}
+	if _, _, paid, _ := e.counts(); paid != 1 || e.signIns != 1 {
+		t.Fatalf("paid posts %d sign-ins %d", paid, e.signIns)
 	}
 }
 

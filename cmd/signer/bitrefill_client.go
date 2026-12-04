@@ -176,6 +176,18 @@ func (c *bitrefillClient) doWithin(ctx context.Context, timeout time.Duration, m
 
 var safeErrorCode = regexp.MustCompile(`^[A-Z][A-Z0-9_]{1,63}$`)
 
+type bitrefillHTTPError struct {
+	status int
+	msg    string
+}
+
+func (e *bitrefillHTTPError) Error() string { return e.msg }
+
+func isBitrefillUnauthorized(err error) bool {
+	var he *bitrefillHTTPError
+	return errors.As(err, &he) && he.status == http.StatusUnauthorized
+}
+
 // statusError reports a status and the body's error_code only when it is an UPPER_SNAKE code, so
 // a server that echoes a header value cannot put a token into the error.
 func statusError(what string, status int, body []byte) error {
@@ -184,14 +196,26 @@ func statusError(what string, status int, body []byte) error {
 	}
 	_ = json.Unmarshal(body, &e)
 	if safeErrorCode.MatchString(e.ErrorCode) {
-		return fmt.Errorf("bitrefill %s: HTTP %d (%s)", what, status, e.ErrorCode)
+		return &bitrefillHTTPError{status, fmt.Sprintf("bitrefill %s: HTTP %d (%s)", what, status, e.ErrorCode)}
 	}
-	return fmt.Errorf("bitrefill %s: HTTP %d", what, status)
+	return &bitrefillHTTPError{status, fmt.Sprintf("bitrefill %s: HTTP %d", what, status)}
+}
+
+func (c *bitrefillClient) sessionKey(s Signer) string { return c.origin + "|" + s.Address().Hex() }
+
+// dropSession forgets the cached session for s if it is still token, so the next session call
+// signs in again.
+func (c *bitrefillClient) dropSession(s Signer, token string) {
+	bitrefillSessionMu.Lock()
+	defer bitrefillSessionMu.Unlock()
+	if e, ok := bitrefillSessions[c.sessionKey(s)]; ok && e.token == token {
+		delete(bitrefillSessions, c.sessionKey(s))
+	}
 }
 
 // session returns a Bitrefill access token for s, signing in with SIWX when none is cached.
 func (c *bitrefillClient) session(ctx context.Context, s Signer) (string, error) {
-	key := c.origin + "|" + s.Address().Hex()
+	key := c.sessionKey(s)
 	bitrefillSessionMu.Lock()
 	defer bitrefillSessionMu.Unlock()
 	if e, ok := bitrefillSessions[key]; ok && c.now().Before(e.expires) {
