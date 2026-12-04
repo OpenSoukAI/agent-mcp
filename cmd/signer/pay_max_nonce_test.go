@@ -7,6 +7,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/google/jsonschema-go/jsonschema"
 )
 
 // pay_for_product must refuse when the live merchant price exceeds
@@ -73,5 +74,18 @@ func TestDeriveNonce(t *testing.T) {
 	// payer-sensitive: a different payer → different nonce
 	if diff := deriveNonce(other, key); diff == got {
 		t.Fatalf("deriveNonce collided across different payers: %x", diff)
+	}
+}
+
+func TestPayForProductSchema_MaxAmountStatesBaseUnits(t *testing.T) {
+	s, err := jsonschema.For[payForProductInput](nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := s.Properties["max_amount"].Description
+	for _, want := range []string{"USDC base units", "6 decimals", "5250000"} {
+		if !strings.Contains(d, want) {
+			t.Fatalf("max_amount description %q lacks %q", d, want)
+		}
 	}
 }

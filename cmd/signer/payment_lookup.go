@@ -11,12 +11,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rpc"
 )
 
 // Bitrefill pays through an ERC-3009 TransferWithAuthorization, and the facilitator may not tell
@@ -29,6 +31,7 @@ type paymentChain interface {
 	headerReader
 	BlockNumber(ctx context.Context) (uint64, error)
 	FilterLogs(ctx context.Context, q ethereum.FilterQuery) ([]types.Log, error)
+	CallContract(ctx context.Context, msg ethereum.CallMsg, blockNumber *big.Int) ([]byte, error)
 	TransactionReceipt(ctx context.Context, h common.Hash) (*types.Receipt, error)
 }
 
@@ -41,11 +44,53 @@ var (
 const (
 	authLogStartMargin = 20
 	authSearchBlocks   = 3600
-	authLogChunk       = 1000
+	authLogChunkMax    = 1000
+	authLogChunkMin    = 10
 	authExpirySlack    = 60
 
 	expiredUnusedReason = "authorization expired unused; nothing was paid"
 )
+
+// authLogChunk is the eth_getLogs block span; it shrinks for the process when the RPC rejects a range.
+var (
+	authLogChunkMu sync.Mutex
+	authLogChunk   uint64 = authLogChunkMax
+)
+
+func currentAuthLogChunk() uint64 {
+	authLogChunkMu.Lock()
+	defer authLogChunkMu.Unlock()
+	return authLogChunk
+}
+
+// rememberAuthLogChunk keeps a span the RPC accepted after a range refusal.
+func rememberAuthLogChunk(n uint64) {
+	authLogChunkMu.Lock()
+	defer authLogChunkMu.Unlock()
+	if n < authLogChunk {
+		authLogChunk = n
+	}
+}
+
+// isLogRangeError matches providers' "block range too large" refusals, e.g. the public Base RPC's
+// 413 {"code":-32614,"message":"eth_getLogs is limited to a 200 range"}.
+func isLogRangeError(err error) bool {
+	var he rpc.HTTPError
+	if errors.As(err, &he) && he.StatusCode == http.StatusRequestEntityTooLarge {
+		return true
+	}
+	var re rpc.Error
+	if errors.As(err, &re) && re.ErrorCode() == -32614 {
+		return true
+	}
+	m := strings.ToLower(err.Error())
+	for _, s := range []string{"-32614", "range", "limited to", "too large"} {
+		if strings.Contains(m, s) {
+			return true
+		}
+	}
+	return false
+}
 
 // findAuthorizationTx makes one pass over [fromBlock, min(latest, fromBlock+authSearchBlocks)].
 func findAuthorizationTx(ctx context.Context, c paymentChain, payer common.Address, nonce [32]byte, fromBlock uint64) (common.Hash, bool, error) {
@@ -58,8 +103,9 @@ func findAuthorizationTx(ctx context.Context, c paymentChain, payer common.Addre
 		end = cap
 	}
 	topics := [][]common.Hash{{authorizationUsedTopic}, {common.BytesToHash(payer.Bytes())}, {common.Hash(nonce)}}
-	for from := fromBlock; from <= end; from += authLogChunk {
-		to := from + authLogChunk - 1
+	chunk, shrunk := currentAuthLogChunk(), false
+	for from := fromBlock; from <= end; {
+		to := from + chunk - 1
 		if to > end {
 			to = end
 		}
@@ -68,8 +114,17 @@ func findAuthorizationTx(ctx context.Context, c paymentChain, payer common.Addre
 			Addresses: []common.Address{baseUSDC}, Topics: topics,
 		})
 		if err != nil {
+			if next := (to - from + 1) / 2; isLogRangeError(err) && ctx.Err() == nil && next >= authLogChunkMin {
+				chunk, shrunk = next, true
+				continue
+			}
 			return common.Hash{}, false, fmt.Errorf("filter logs: %w", err)
 		}
+		if shrunk {
+			rememberAuthLogChunk(chunk)
+			shrunk = false
+		}
+		from = to + 1
 		for _, l := range logs {
 			if !l.Removed {
 				return l.TxHash, true, nil
@@ -149,6 +204,31 @@ func requireSuccessful(ctx context.Context, c paymentChain, h common.Hash) error
 	return nil
 }
 
+var authorizationStateSelector = crypto.Keccak256([]byte("authorizationState(address,bytes32)"))[:4]
+
+// authorizationUsed is the token's ERC-3009 authorizationState(payer, nonce): true once used or canceled.
+func authorizationUsed(ctx context.Context, c paymentChain, payer common.Address, nonce [32]byte) (bool, error) {
+	data := make([]byte, 0, 68)
+	data = append(data, authorizationStateSelector...)
+	data = append(data, common.LeftPadBytes(payer.Bytes(), 32)...)
+	data = append(data, nonce[:]...)
+	usdc := baseUSDC
+	out, err := c.CallContract(ctx, ethereum.CallMsg{To: &usdc, Data: data}, nil)
+	if err != nil {
+		return false, fmt.Errorf("authorizationState: %w", err)
+	}
+	if len(out) != 32 {
+		return false, fmt.Errorf("authorizationState: %d-byte result", len(out))
+	}
+	v := new(big.Int).SetBytes(out)
+	if v.Sign() != 0 && v.Cmp(big.NewInt(1)) != 0 {
+		return false, errors.New("authorizationState: result is not a bool")
+	}
+	return v.Sign() != 0, nil
+}
+
+// authorizationExpiredUnused reports whether e's authorization is past validBefore (plus slack) and
+// the token says it was never used, so it can no longer move money. It needs no log search.
 func authorizationExpiredUnused(ctx context.Context, c paymentChain, e outboxEntry) (bool, error) {
 	now, err := chainNow(ctx, c)
 	if err != nil {
@@ -164,11 +244,11 @@ func authorizationExpiredUnused(ctx context.Context, c paymentChain, e outboxEnt
 	if err != nil {
 		return false, err
 	}
-	_, found, err := findAuthorizationTx(ctx, c, common.HexToAddress(e.Payer), nonce, e.FromBlock)
+	used, err := authorizationUsed(ctx, c, common.HexToAddress(e.Payer), nonce)
 	if err != nil {
 		return false, err
 	}
-	return !found, nil
+	return !used, nil
 }
 
 func parseNonce(s string) ([32]byte, error) {
@@ -327,18 +407,16 @@ func advanceAwaiting(ctx context.Context, env flushEnv, e *outboxEntry) {
 		return
 	}
 	h, found, err := findAuthorizationTx(ctx, env.chain, payer, nonce, e.FromBlock)
-	if err != nil {
-		e.LastError = shortErr(err)
-		return
-	}
-	if !found {
-		expired, err := authorizationExpiredUnused(ctx, env.chain, *e)
+	if err != nil || !found {
+		expired, xerr := authorizationExpiredUnused(ctx, env.chain, *e)
 		switch {
-		case err != nil:
-			e.LastError = shortErr(err)
-		case expired:
+		case xerr == nil && expired:
 			e.State = stateFailed
 			e.LastError = expiredUnusedReason
+		case err != nil:
+			e.LastError = shortErr(err)
+		case xerr != nil:
+			e.LastError = shortErr(xerr)
 		}
 		return
 	}

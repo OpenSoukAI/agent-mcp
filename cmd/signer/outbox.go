@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -230,6 +231,23 @@ type reportOutcome struct {
 	PurchaseID   string
 	Error        string
 	PriceFlagged *bool
+	// Unconfirmed is a 503: the facilitator has not seen enough confirmations yet.
+	Unconfirmed bool
+	RetryAfter  time.Duration
+}
+
+const (
+	defaultReportRetryAfter = 15 * time.Second
+	maxReportRetryAfter     = 20 * time.Second
+)
+
+// reportRetryAfter reads a Retry-After in seconds, capped at maxReportRetryAfter.
+func reportRetryAfter(h string) time.Duration {
+	n, err := strconv.Atoi(strings.TrimSpace(h))
+	if err != nil || n < 0 {
+		return defaultReportRetryAfter
+	}
+	return min(time.Duration(n)*time.Second, maxReportRetryAfter)
 }
 
 func sendReport(ctx context.Context, client *http.Client, facilitator string, e outboxEntry) reportOutcome {
@@ -283,6 +301,8 @@ func sendReport(ctx context.Context, client *http.Client, facilitator string, e 
 			msg = msg[:300]
 		}
 		return reportOutcome{Outcome: "rejected", Error: msg}
+	case resp.StatusCode == http.StatusServiceUnavailable:
+		return reportOutcome{Outcome: "queued", Error: "facilitator http 503", Unconfirmed: true, RetryAfter: reportRetryAfter(resp.Header.Get("Retry-After"))}
 	default:
 		return reportOutcome{Outcome: "queued", Error: fmt.Sprintf("facilitator http %d", resp.StatusCode)}
 	}

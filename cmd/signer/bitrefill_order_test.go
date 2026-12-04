@@ -65,6 +65,31 @@ func TestGetBitrefillOrder_Delivered(t *testing.T) {
 	}
 }
 
+func TestGetBitrefillOrder_Status401SignsInAgain(t *testing.T) {
+	var delivered atomic.Bool
+	e := externalPayEnv(t, extOpts{status: func(*extEnv) string {
+		if delivered.Load() {
+			return string(brFixture(t, "status-delivered.json"))
+		}
+		return pendingStatus
+	}})
+	t.Setenv("BITREFILL_DELIVERY_WAIT", "100ms")
+	if _, err := e.pay(payForProductInput{}); err != nil {
+		t.Fatal(err)
+	}
+	delivered.Store(true)
+	e.mu.Lock()
+	e.status401Left, e.signIns = 1, 0
+	e.mu.Unlock()
+	out, err := e.getOrder(getBitrefillOrderInput{})
+	if err != nil || out.OrderStatus != "delivered" || out.Warning != "" {
+		t.Fatalf("err %v out %+v", err, out)
+	}
+	if e.signIns != 1 {
+		t.Fatalf("sign-ins %d", e.signIns)
+	}
+}
+
 func TestGetBitrefillOrder_PendingNoPolling(t *testing.T) {
 	e := externalPayEnv(t, extOpts{status: func(*extEnv) string { return pendingStatus }})
 	t.Setenv("BITREFILL_DELIVERY_WAIT", "100ms")

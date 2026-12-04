@@ -146,8 +146,13 @@ func (p *extPurchase) readStatus(ctx context.Context, key Signer) error {
 		return err
 	}
 	p.session = s
-	st, body, err := p.br.status(ctx, s, p.entry.InvoiceID)
-	if err != nil {
+	var st bitrefillStatus
+	var body []byte
+	if err := p.withSession(ctx, func(token string) error {
+		var serr error
+		st, body, serr = p.br.status(ctx, token, p.entry.InvoiceID)
+		return serr
+	}); err != nil {
 		return err
 	}
 	p.status, p.statusBody = st, body
