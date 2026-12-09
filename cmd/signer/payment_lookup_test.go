@@ -153,7 +153,7 @@ func TestFindAuthorizationTx_FiltersByPayerAndNonce(t *testing.T) {
 	other := [32]byte{0x01}
 	c.logs = append(c.logs, authLog(testPayer, other, 150, common.HexToHash("0x1")))
 	c.logs = append(c.logs, authLog(testPayer, testNonce, 160, testTx))
-	h, ok, err := findAuthorizationTx(context.Background(), c, testPayer, testNonce, 100)
+	h, ok, err := findAuthorizationTx(context.Background(), c, baseUSDC, testPayer, testNonce, 100)
 	if err != nil || !ok || h != testTx {
 		t.Fatalf("got %s %v %v", h, ok, err)
 	}
@@ -173,7 +173,7 @@ func TestFindAuthorizationTx_ChunksAndCapsRange(t *testing.T) {
 	resetAuthLogChunk(t)
 	c := newFakePaymentChain()
 	c.latest = 100 + 5000
-	_, ok, err := findAuthorizationTx(context.Background(), c, testPayer, testNonce, 100)
+	_, ok, err := findAuthorizationTx(context.Background(), c, baseUSDC, testPayer, testNonce, 100)
 	if err != nil || ok {
 		t.Fatalf("%v %v", ok, err)
 	}
@@ -192,7 +192,7 @@ func TestAwaitPaymentTx_UsesVerifiedHint(t *testing.T) {
 	c := newFakePaymentChain()
 	c.latest = 200
 	c.addPayment(150, testTx, types.ReceiptStatusSuccessful)
-	h, ok, _, err := awaitPaymentTx(context.Background(), c, testPayer, testNonce, 100, testTx, time.Second)
+	h, ok, _, err := awaitPaymentTx(context.Background(), c, baseUSDC, testPayer, testNonce, 100, testTx, time.Second)
 	if err != nil || !ok || h != testTx {
 		t.Fatalf("got %s %v %v", h, ok, err)
 	}
@@ -207,7 +207,7 @@ func TestAwaitPaymentTx_IgnoresHintWithoutAuthorization(t *testing.T) {
 	bogus := common.HexToHash("0xbad")
 	c.receipts[bogus] = &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: bogus}
 	c.addPayment(150, testTx, types.ReceiptStatusSuccessful)
-	h, ok, _, err := awaitPaymentTx(context.Background(), c, testPayer, testNonce, 100, bogus, time.Second)
+	h, ok, _, err := awaitPaymentTx(context.Background(), c, baseUSDC, testPayer, testNonce, 100, bogus, time.Second)
 	if err != nil || !ok || h != testTx {
 		t.Fatalf("got %s %v %v", h, ok, err)
 	}
@@ -217,7 +217,7 @@ func TestAwaitPaymentTx_RevertedTxIsError(t *testing.T) {
 	c := newFakePaymentChain()
 	c.latest = 200
 	c.addPayment(150, testTx, types.ReceiptStatusFailed)
-	_, _, _, err := awaitPaymentTx(context.Background(), c, testPayer, testNonce, 100, common.Hash{}, time.Second)
+	_, _, _, err := awaitPaymentTx(context.Background(), c, baseUSDC, testPayer, testNonce, 100, common.Hash{}, time.Second)
 	if err == nil {
 		t.Fatal("want reverted error")
 	}
@@ -229,7 +229,7 @@ func TestAwaitPaymentTx_TimesOutUnfound(t *testing.T) {
 	defer func() { authLogPollInterval = old }()
 	c := newFakePaymentChain()
 	c.latest = 200
-	h, ok, lookupErr, err := awaitPaymentTx(context.Background(), c, testPayer, testNonce, 100, common.Hash{}, 50*time.Millisecond)
+	h, ok, lookupErr, err := awaitPaymentTx(context.Background(), c, baseUSDC, testPayer, testNonce, 100, common.Hash{}, 50*time.Millisecond)
 	if err != nil || ok || h != (common.Hash{}) || lookupErr != "" {
 		t.Fatalf("got %s %v %v", h, ok, err)
 	}
@@ -275,7 +275,7 @@ func TestAuthorizationExpiredUnused(t *testing.T) {
 
 func TestAuthorizationUsed_CallsAuthorizationState(t *testing.T) {
 	c := newFakePaymentChain()
-	if _, err := authorizationUsed(context.Background(), c, testPayer, testNonce); err != nil {
+	if _, err := authorizationUsed(context.Background(), c, baseUSDC, testPayer, testNonce); err != nil {
 		t.Fatal(err)
 	}
 	d := c.callsData[0]
@@ -291,7 +291,7 @@ func TestFindAuthorizationTx_ShrinksChunkOnRangeLimit(t *testing.T) {
 	c.maxRange = 200
 	c.latest = 100 + 5000
 	c.addPayment(650, testTx, types.ReceiptStatusSuccessful)
-	h, ok, err := findAuthorizationTx(context.Background(), c, testPayer, testNonce, 100)
+	h, ok, err := findAuthorizationTx(context.Background(), c, baseUSDC, testPayer, testNonce, 100)
 	if err != nil || !ok || h != testTx {
 		t.Fatalf("got %s %v %v", h, ok, err)
 	}
@@ -302,7 +302,7 @@ func TestFindAuthorizationTx_ShrinksChunkOnRangeLimit(t *testing.T) {
 		t.Fatalf("rejected = %d, want 3", c.rejected)
 	}
 	c.rejected = 0
-	if _, ok, err := findAuthorizationTx(context.Background(), c, testPayer, testNonce, 100); err != nil || !ok || c.rejected != 0 {
+	if _, ok, err := findAuthorizationTx(context.Background(), c, baseUSDC, testPayer, testNonce, 100); err != nil || !ok || c.rejected != 0 {
 		t.Fatalf("second pass: %v %v, rejected %d", ok, err, c.rejected)
 	}
 }
@@ -312,7 +312,7 @@ func TestFindAuthorizationTx_RangeLimitFloorErrors(t *testing.T) {
 	c := newFakePaymentChain()
 	c.maxRange = 5
 	c.latest = 100 + 700
-	_, ok, err := findAuthorizationTx(context.Background(), c, testPayer, testNonce, 100)
+	_, ok, err := findAuthorizationTx(context.Background(), c, baseUSDC, testPayer, testNonce, 100)
 	if err == nil || ok || !strings.Contains(err.Error(), "limited to a 200 range") {
 		t.Fatalf("got %v %v", ok, err)
 	}
@@ -543,7 +543,7 @@ func TestAwaitPaymentTx_ReceiptNotFoundThenFound(t *testing.T) {
 	c.latest = 200
 	c.addPayment(150, testTx, types.ReceiptStatusSuccessful)
 	c.receiptMisses = 1
-	h, ok, _, err := awaitPaymentTx(context.Background(), c, testPayer, testNonce, 100, common.Hash{}, time.Second)
+	h, ok, _, err := awaitPaymentTx(context.Background(), c, baseUSDC, testPayer, testNonce, 100, common.Hash{}, time.Second)
 	if err != nil || !ok || h != testTx {
 		t.Fatalf("a lagging receipt must be retried: %s %v %v", h, ok, err)
 	}
@@ -595,7 +595,7 @@ func TestAwaitPaymentTx_ReturnsLastLookupError(t *testing.T) {
 	c := newFakePaymentChain()
 	c.latest = 200
 	c.filterErr = errors.New("query exceeds max block range 500")
-	_, ok, lookupErr, err := awaitPaymentTx(context.Background(), c, testPayer, testNonce, 100, common.Hash{}, 50*time.Millisecond)
+	_, ok, lookupErr, err := awaitPaymentTx(context.Background(), c, baseUSDC, testPayer, testNonce, 100, common.Hash{}, 50*time.Millisecond)
 	if err != nil || ok || !strings.Contains(lookupErr, "max block range") {
 		t.Fatalf("got ok=%v lookupErr=%q err=%v", ok, lookupErr, err)
 	}

@@ -27,6 +27,20 @@ import (
 
 var authorizationUsedTopic = crypto.Keccak256Hash([]byte("AuthorizationUsed(address,bytes32)"))
 
+// usdcByChain is the USDC token external purchases pay in, per chain.
+var usdcByChain = map[int64]common.Address{
+	8453:  baseUSDC,
+	84532: common.HexToAddress("0x036CbD53842c5426634e7929541eC2318f3dCF7e"),
+}
+
+func usdcFor(chainID int64) (common.Address, error) {
+	a, ok := usdcByChain[chainID]
+	if !ok {
+		return common.Address{}, fmt.Errorf("chain %d has no known USDC token", chainID)
+	}
+	return a, nil
+}
+
 type paymentChain interface {
 	headerReader
 	BlockNumber(ctx context.Context) (uint64, error)
@@ -93,7 +107,7 @@ func isLogRangeError(err error) bool {
 }
 
 // findAuthorizationTx makes one pass over [fromBlock, min(latest, fromBlock+authSearchBlocks)].
-func findAuthorizationTx(ctx context.Context, c paymentChain, payer common.Address, nonce [32]byte, fromBlock uint64) (common.Hash, bool, error) {
+func findAuthorizationTx(ctx context.Context, c paymentChain, usdc, payer common.Address, nonce [32]byte, fromBlock uint64) (common.Hash, bool, error) {
 	latest, err := c.BlockNumber(ctx)
 	if err != nil {
 		return common.Hash{}, false, fmt.Errorf("read latest block: %w", err)
@@ -111,7 +125,7 @@ func findAuthorizationTx(ctx context.Context, c paymentChain, payer common.Addre
 		}
 		logs, err := c.FilterLogs(ctx, ethereum.FilterQuery{
 			FromBlock: new(big.Int).SetUint64(from), ToBlock: new(big.Int).SetUint64(to),
-			Addresses: []common.Address{baseUSDC}, Topics: topics,
+			Addresses: []common.Address{usdc}, Topics: topics,
 		})
 		if err != nil {
 			if next := (to - from + 1) / 2; isLogRangeError(err) && ctx.Err() == nil && next >= authLogChunkMin {
@@ -134,12 +148,12 @@ func findAuthorizationTx(ctx context.Context, c paymentChain, payer common.Addre
 	return common.Hash{}, false, nil
 }
 
-func receiptAuthorizes(r *types.Receipt, payer common.Address, nonce [32]byte) bool {
+func receiptAuthorizes(r *types.Receipt, usdc, payer common.Address, nonce [32]byte) bool {
 	if r == nil {
 		return false
 	}
 	for _, l := range r.Logs {
-		if l != nil && l.Address == baseUSDC && len(l.Topics) == 3 && l.Topics[0] == authorizationUsedTopic &&
+		if l != nil && l.Address == usdc && len(l.Topics) == 3 && l.Topics[0] == authorizationUsedTopic &&
 			l.Topics[1] == common.BytesToHash(payer.Bytes()) && l.Topics[2] == common.Hash(nonce) {
 			return true
 		}
@@ -150,9 +164,9 @@ func receiptAuthorizes(r *types.Receipt, payer common.Address, nonce [32]byte) b
 // awaitPaymentTx polls for the payment tx until budget. A missing receipt or a failed search is
 // retried, since load-balanced RPCs lag; only a revert is an error. lookupErr is the last such
 // failure (RPC URL redacted) when the budget runs out without a find.
-func awaitPaymentTx(ctx context.Context, c paymentChain, payer common.Address, nonce [32]byte, fromBlock uint64, hint common.Hash, budget time.Duration) (h common.Hash, found bool, lookupErr string, err error) {
+func awaitPaymentTx(ctx context.Context, c paymentChain, usdc, payer common.Address, nonce [32]byte, fromBlock uint64, hint common.Hash, budget time.Duration) (h common.Hash, found bool, lookupErr string, err error) {
 	if hint != (common.Hash{}) {
-		if r, err := c.TransactionReceipt(ctx, hint); err == nil && r != nil && receiptAuthorizes(r, payer, nonce) && r.Status == types.ReceiptStatusSuccessful {
+		if r, err := c.TransactionReceipt(ctx, hint); err == nil && r != nil && receiptAuthorizes(r, usdc, payer, nonce) && r.Status == types.ReceiptStatusSuccessful {
 			return hint, true, "", nil
 		}
 	}
@@ -160,7 +174,7 @@ func awaitPaymentTx(ctx context.Context, c paymentChain, payer common.Address, n
 	defer cancel()
 	var last error
 	for {
-		h, ok, err := findAuthorizationTx(bctx, c, payer, nonce, fromBlock)
+		h, ok, err := findAuthorizationTx(bctx, c, usdc, payer, nonce, fromBlock)
 		if err == nil && ok {
 			r, rerr := c.TransactionReceipt(bctx, h)
 			switch {
@@ -207,12 +221,11 @@ func requireSuccessful(ctx context.Context, c paymentChain, h common.Hash) error
 var authorizationStateSelector = crypto.Keccak256([]byte("authorizationState(address,bytes32)"))[:4]
 
 // authorizationUsed is the token's ERC-3009 authorizationState(payer, nonce): true once used or canceled.
-func authorizationUsed(ctx context.Context, c paymentChain, payer common.Address, nonce [32]byte) (bool, error) {
+func authorizationUsed(ctx context.Context, c paymentChain, usdc, payer common.Address, nonce [32]byte) (bool, error) {
 	data := make([]byte, 0, 68)
 	data = append(data, authorizationStateSelector...)
 	data = append(data, common.LeftPadBytes(payer.Bytes(), 32)...)
 	data = append(data, nonce[:]...)
-	usdc := baseUSDC
 	out, err := c.CallContract(ctx, ethereum.CallMsg{To: &usdc, Data: data}, nil)
 	if err != nil {
 		return false, fmt.Errorf("authorizationState: %w", err)
@@ -244,7 +257,11 @@ func authorizationExpiredUnused(ctx context.Context, c paymentChain, e outboxEnt
 	if err != nil {
 		return false, err
 	}
-	used, err := authorizationUsed(ctx, c, common.HexToAddress(e.Payer), nonce)
+	usdc, err := usdcFor(e.ChainID)
+	if err != nil {
+		return false, err
+	}
+	used, err := authorizationUsed(ctx, c, usdc, common.HexToAddress(e.Payer), nonce)
 	if err != nil {
 		return false, err
 	}
@@ -406,7 +423,12 @@ func advanceAwaiting(ctx context.Context, env flushEnv, e *outboxEntry) {
 		e.LastError = err.Error()
 		return
 	}
-	h, found, err := findAuthorizationTx(ctx, env.chain, payer, nonce, e.FromBlock)
+	usdc, err := usdcFor(env.chainID)
+	if err != nil {
+		e.LastError = err.Error()
+		return
+	}
+	h, found, err := findAuthorizationTx(ctx, env.chain, usdc, payer, nonce, e.FromBlock)
 	if err != nil || !found {
 		expired, xerr := authorizationExpiredUnused(ctx, env.chain, *e)
 		switch {

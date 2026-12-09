@@ -107,11 +107,12 @@ type extOpts struct {
 	status        func(e *extEnv) string    // status body; default delivered
 	statusCode    int                       // status route HTTP code; default 200
 	inspectOnPaid func(e *extEnv)
-	rpcPath       string // BASE_RPC_URL path; default /rpc
-	rpcDeadAfter  bool   // once paid, the RPC drops every connection
-	facRetryAfter string // Retry-After on a facilitator 503
-	create401     int    // invoice creates answered 401 before the normal reply; -1 always
-	status401     int    // status reads answered 401 before the normal reply; -1 always
+	rpcPath       string         // BASE_RPC_URL path; default /rpc
+	rpcDeadAfter  bool           // once paid, the RPC drops every connection
+	facRetryAfter string         // Retry-After on a facilitator 503
+	create401     int            // invoice creates answered 401 before the normal reply; -1 always
+	status401     int            // status reads answered 401 before the normal reply; -1 always
+	usdc          common.Address // token of the AuthorizationUsed log; default Base USDC
 }
 
 type extEnv struct {
@@ -402,8 +403,12 @@ func resetExtGlobals(t *testing.T) {
 func (e *extEnv) authLog() *types.Log {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	usdc := e.opts.usdc
+	if usdc == (common.Address{}) {
+		usdc = baseUSDC
+	}
 	return &types.Log{
-		Address:     baseUSDC,
+		Address:     usdc,
 		Topics:      []common.Hash{authorizationUsedTopic, common.BytesToHash(e.payer.Bytes()), e.nonce},
 		Data:        []byte{},
 		BlockNumber: 1001,
