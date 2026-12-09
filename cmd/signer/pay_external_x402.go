@@ -29,8 +29,6 @@ import (
 var (
 	// x402NetworkV1 is the v1 network name of each chain the signer pays on; v2 uses eip155:<id>.
 	x402NetworkV1 = map[int64]string{8453: "base", 84532: "base-sepolia"}
-	// usdcDomainName is the USDC EIP-712 domain name, for a 402 whose extra omits it.
-	usdcDomainName = map[int64]string{8453: "USD Coin", 84532: "USDC"}
 )
 
 const (
@@ -112,9 +110,6 @@ func checkX402Settlement(tok decodedAttributionToken, s externalSettlement, chai
 	if err != nil || got != normalizeHex32(want) {
 		return errors.New("ref link settlement endpoint does not match the token's product; nothing was paid")
 	}
-	if _, err := usdcFor(chainID); err != nil {
-		return fmt.Errorf("x402 external purchases are not supported on chain %d; nothing was paid", chainID)
-	}
 	return nil
 }
 
@@ -179,11 +174,7 @@ func parseX402Challenge(hdr http.Header, body []byte) ([]x402Offer, error) {
 
 // selectX402Offer returns the first exact USDC offer on this chain that pays one of the merchant's
 // settlement addresses. An offer on this chain that fails a check is the error when none passes.
-func selectX402Offer(offers []x402Offer, settlementAddresses []string, chainID int64) (x402Offer, error) {
-	usdc, err := usdcFor(chainID)
-	if err != nil {
-		return x402Offer{}, err
-	}
+func selectX402Offer(offers []x402Offer, settlementAddresses []string, chainID int64, usdc common.Address) (x402Offer, error) {
 	var firstErr error
 	var seen []string
 	for _, o := range offers {
@@ -191,7 +182,7 @@ func selectX402Offer(offers []x402Offer, settlementAddresses []string, chainID i
 		if o.version == 1 {
 			want = x402NetworkV1[chainID]
 		}
-		if o.req.Network != want {
+		if want == "" || o.req.Network != want {
 			seen = append(seen, strconv.Quote(capText(o.req.Network, 64)))
 			continue
 		}
@@ -201,7 +192,7 @@ func selectX402Offer(offers []x402Offer, settlementAddresses []string, chainID i
 		case o.req.Scheme != "exact":
 			err = fmt.Errorf("merchant's 402 scheme %q is not \"exact\"", capText(o.req.Scheme, 64))
 		case !common.IsHexAddress(o.req.Asset) || common.HexToAddress(o.req.Asset) != usdc:
-			err = fmt.Errorf("merchant's 402 asset %q is not USDC %s on chain %d", capText(o.req.Asset, 64), usdc.Hex(), chainID)
+			err = fmt.Errorf("merchant's 402 asset %q is not the protocol's payment token %s on chain %d", capText(o.req.Asset, 64), usdc.Hex(), chainID)
 		case !ok || amt.Sign() <= 0:
 			err = fmt.Errorf("merchant's 402 amount %q is not a positive integer", capText(o.req.Amount, 64))
 		case !inSettlement(o.req.PayTo, settlementAddresses):
@@ -335,6 +326,10 @@ func payExternalX402(ctx context.Context, in payForProductInput, tok decodedAttr
 	if err != nil {
 		return fail(nothingPaid(redactRPCErr(err)))
 	}
+	usdc, err := routerToken(ctx, client, chainID, router)
+	if err != nil {
+		return fail(nothingPaid(redactRPCErr(err)))
+	}
 	if err := checkAgentController(ctx, client, registry, big.NewInt(agentID), key.Address()); err != nil {
 		return fail(nothingPaid(redactRPCErr(err)))
 	}
@@ -374,7 +369,7 @@ func payExternalX402(ctx context.Context, in payForProductInput, tok decodedAttr
 	if err != nil {
 		return fail(nothingPaid(err))
 	}
-	offer, err := selectX402Offer(offers, settlement.SettlementAddresses, chainID)
+	offer, err := selectX402Offer(offers, settlement.SettlementAddresses, chainID, usdc)
 	if err != nil {
 		return fail(err)
 	}
@@ -452,7 +447,7 @@ func (p *extPurchase) authorizeX402(ctx context.Context, in payForProductInput, 
 	p.entry = outboxEntry{
 		ChainID: p.chainID, InvoiceID: nonceHex, Payer: payer.Hex(), Nonce: nonceHex, Provider: externalProviderX402,
 		IdempotencyKey: in.IdempotencyKey, AttributionToken: rawToken, AmountUSDC: o.req.Amount,
-		PayTo: common.HexToAddress(o.req.PayTo).Hex(), BuyerAgentID: agentID, ValidBefore: validBefore,
+		PayTo: common.HexToAddress(o.req.PayTo).Hex(), Token: common.HexToAddress(o.req.Asset).Hex(), BuyerAgentID: agentID, ValidBefore: validBefore,
 		FromBlock: from, CreatedAt: ts, UpdatedAt: ts, State: stateAwaitingTx,
 	}
 	p.env.stamp(&p.entry)
@@ -477,7 +472,11 @@ func (p *extPurchase) x402PaymentHeader(ctx context.Context, payer common.Addres
 		signReq.Extra[k] = v
 	}
 	if s, _ := signReq.Extra["name"].(string); s == "" {
-		signReq.Extra["name"] = usdcDomainName[p.chainID]
+		name, err := tokenName(ctx, p.env.chain, common.HexToAddress(o.req.Asset))
+		if err != nil {
+			return "", "", err
+		}
+		signReq.Extra["name"] = name
 	}
 	if s, _ := signReq.Extra["version"].(string); s == "" {
 		signReq.Extra["version"] = "2"
@@ -549,7 +548,7 @@ func (p *extPurchase) finishX402(ctx context.Context, hint common.Hash) (*sdkmcp
 		if err != nil {
 			return nil, payForProductOutput{}, p.x402MayHaveMoved(err.Error())
 		}
-		usdc, err := usdcFor(p.chainID)
+		usdc, err := entryToken(*e)
 		if err != nil {
 			return nil, payForProductOutput{}, p.x402MayHaveMoved(err.Error())
 		}

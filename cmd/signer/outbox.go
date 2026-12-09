@@ -59,6 +59,8 @@ type outboxEntry struct {
 	// Provider is "" for entries written before x402 purchases existed: those are Bitrefill.
 	Provider     string `json:"provider,omitempty"`
 	ResponseFile string `json:"responseFile,omitempty"`
+	// Token is the ERC-3009 token the authorization was signed over; "" means Base USDC.
+	Token string `json:"token,omitempty"`
 	// Facilitator and Router name the deployment that recorded the entry; only it may advance it.
 	Facilitator string `json:"facilitator"`
 	Router      string `json:"router"`

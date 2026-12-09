@@ -26,7 +26,9 @@ import (
 const (
 	tbsPayTo       = "0xd6fCE15298Fc9D60f867d9455D497177Da9BFB0a"
 	coingeckoPayTo = "0x110cdBba7FE6434Ec4CE3464CC523942ad6Fb784"
-	sepoliaUSDC    = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"
+	// circleSepoliaUSDC is Circle's Base Sepolia USDC; the testnet SplitRouter pays in mockUSDC.
+	circleSepoliaUSDC = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"
+	mockUSDC          = "0x254a83eEbF1913E56EA951bf12FE375Aa86175b9"
 )
 
 func x402Fixture(t *testing.T, name string) string {
@@ -78,7 +80,7 @@ func TestParseX402Challenge_RealTBS(t *testing.T) {
 		offers[0].resource.URL != "https://x402.tbs-digital.com/weather/current" {
 		t.Fatalf("offers %+v", offers)
 	}
-	o, err := selectX402Offer(offers, []string{strings.ToLower(tbsPayTo)}, 8453)
+	o, err := selectX402Offer(offers, []string{strings.ToLower(tbsPayTo)}, 8453, baseUSDC)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +88,7 @@ func TestParseX402Challenge_RealTBS(t *testing.T) {
 		o.req.Extra["name"] != "USD Coin" || o.req.Extra["version"] != "2" {
 		t.Fatalf("offer %+v", o.req)
 	}
-	_, err = selectX402Offer(offers, []string{coingeckoPayTo}, 8453)
+	_, err = selectX402Offer(offers, []string{coingeckoPayTo}, 8453, baseUSDC)
 	if err == nil || !strings.Contains(err.Error(), "payTo") || !strings.Contains(err.Error(), "nothing was paid") {
 		t.Fatalf("foreign payTo: %v", err)
 	}
@@ -104,11 +106,11 @@ func TestParseX402Challenge_RealCoinGeckoPicksBase(t *testing.T) {
 	if len(offers) != 3 {
 		t.Fatalf("want the Base, Solana and Polygon offers, got %d", len(offers))
 	}
-	o, err := selectX402Offer(offers, []string{coingeckoPayTo}, 8453)
+	o, err := selectX402Offer(offers, []string{coingeckoPayTo}, 8453, baseUSDC)
 	if err != nil || o.req.Network != "eip155:8453" || o.req.Amount != "5000" || o.req.MaxTimeoutSeconds != 60 {
 		t.Fatalf("offer %+v err %v", o.req, err)
 	}
-	_, err = selectX402Offer(offers, []string{coingeckoPayTo}, 84532)
+	_, err = selectX402Offer(offers, []string{coingeckoPayTo}, 84532, common.HexToAddress(mockUSDC))
 	if err == nil || !strings.Contains(err.Error(), "no payment on chain 84532") || !strings.Contains(err.Error(), `"eip155:8453"`) {
 		t.Fatalf("wrong chain: %v", err)
 	}
@@ -122,15 +124,18 @@ func TestParseX402Challenge_V1Body(t *testing.T) {
 	if len(offers) != 1 || offers[0].version != 1 || offers[0].req.Amount != "1500" || offers[0].req.Extra["name"] != "USD Coin" {
 		t.Fatalf("offers %+v", offers)
 	}
-	if _, err := selectX402Offer(offers, []string{tbsPayTo}, 8453); err != nil {
+	if _, err := selectX402Offer(offers, []string{tbsPayTo}, 8453, baseUSDC); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := selectX402Offer(offers, []string{tbsPayTo}, 84532); err == nil {
+	if _, err := selectX402Offer(offers, []string{tbsPayTo}, 84532, common.HexToAddress(mockUSDC)); err == nil {
 		t.Fatal("v1 network base accepted on Base Sepolia")
 	}
-	sep, _ := parseX402Challenge(http.Header{}, []byte(x402V1Body("base-sepolia", sepoliaUSDC, tbsPayTo, "1500")))
-	if _, err := selectX402Offer(sep, []string{tbsPayTo}, 84532); err != nil {
+	sep, _ := parseX402Challenge(http.Header{}, []byte(x402V1Body("base-sepolia", mockUSDC, tbsPayTo, "1500")))
+	if _, err := selectX402Offer(sep, []string{tbsPayTo}, 84532, common.HexToAddress(mockUSDC)); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := selectX402Offer(sep, []string{tbsPayTo}, 31337, common.HexToAddress(mockUSDC)); err == nil {
+		t.Fatal("v1 offer accepted on a chain with no v1 network name")
 	}
 }
 
@@ -141,7 +146,7 @@ func TestSelectX402Offer_Refusals(t *testing.T) {
 	}{
 		"payTo outside settlement": {func(a map[string]any) { a["payTo"] = coingeckoPayTo }, "payTo"},
 		"asset not USDC":           {func(a map[string]any) { a["asset"] = "0x4200000000000000000000000000000000000006" }, "asset"},
-		"asset is Sepolia USDC":    {func(a map[string]any) { a["asset"] = sepoliaUSDC }, "asset"},
+		"asset is Sepolia USDC":    {func(a map[string]any) { a["asset"] = circleSepoliaUSDC }, "asset"},
 		"network another chain":    {func(a map[string]any) { a["network"] = "eip155:84532" }, "no payment on chain 8453"},
 		"network v1 name in v2":    {func(a map[string]any) { a["network"] = "base" }, "no payment on chain 8453"},
 		"scheme not exact":         {func(a map[string]any) { a["scheme"] = "upto" }, "scheme"},
@@ -153,7 +158,7 @@ func TestSelectX402Offer_Refusals(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = selectX402Offer(offers, []string{tbsPayTo}, 8453)
+			_, err = selectX402Offer(offers, []string{tbsPayTo}, 8453, baseUSDC)
 			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "refusing before signing") {
 				t.Fatalf("got %v, want an error naming %q", err, tc.want)
 			}
@@ -185,9 +190,6 @@ func TestCheckX402Settlement(t *testing.T) {
 		if err := checkX402Settlement(tok, s, 8453); err == nil || !strings.Contains(err.Error(), "nothing was paid") {
 			t.Errorf("%s: %v", name, err)
 		}
-	}
-	if err := checkX402Settlement(tok, ok, 1); err == nil {
-		t.Error("chain without known USDC accepted")
 	}
 }
 
@@ -241,7 +243,10 @@ func x402PayEnv(t *testing.T, xo x402Opts) *x402Env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	usdc, _ := usdcFor(xo.chainID)
+	usdc := baseUSDC
+	if xo.chainID != 8453 {
+		usdc = common.HexToAddress(mockUSDC)
+	}
 	ext := &extEnv{t: t, key: k, signer: newLocalSigner(k), base: t.TempDir()}
 	ext.opts = extOpts{signer: ext.signer, usdc: usdc}
 	e := &x402Env{extEnv: ext, xo: xo}
@@ -654,31 +659,107 @@ func TestPayExternalX402_V1ChallengeSendsXPayment(t *testing.T) {
 	}
 }
 
-func TestPayExternalX402_BaseSepoliaUsesItsUSDCDomain(t *testing.T) {
-	e := x402PayEnv(t, x402Opts{chainID: 84532, challenge: func(e *x402Env) (http.Header, string) {
+func sepoliaChallenge(asset string, extra map[string]any) func(e *x402Env) (http.Header, string) {
+	return func(e *x402Env) (http.Header, string) {
 		return http.Header{"Payment-Required": {x402V2Header(e.t, func(a map[string]any) {
-			a["network"], a["asset"] = "eip155:84532", sepoliaUSDC
-			delete(a, "extra")
+			a["network"], a["asset"] = "eip155:84532", asset
+			if extra == nil {
+				delete(a, "extra")
+			} else {
+				a["extra"] = extra
+			}
 		})}}, ""
-	}})
-	if _, err := e.pay(payForProductInput{}); err != nil {
-		t.Fatal(err)
 	}
-	var p struct {
-		Accepted map[string]any `json:"accepted"`
-		Payload  struct {
-			Signature     string                        `json:"signature"`
-			Authorization evm.ExactEIP3009Authorization `json:"authorization"`
-		} `json:"payload"`
+}
+
+type paidAuth struct {
+	Accepted map[string]any `json:"accepted"`
+	Payload  struct {
+		Signature     string                        `json:"signature"`
+		Authorization evm.ExactEIP3009Authorization `json:"authorization"`
+	} `json:"payload"`
+}
+
+func TestPayExternalX402_RouterTokenOnBaseSepolia(t *testing.T) {
+	e := x402PayEnv(t, x402Opts{chainID: 84532, challenge: sepoliaChallenge(mockUSDC, nil)})
+	out, err := e.pay(payForProductInput{})
+	if err != nil || out.ReportStatus != "recorded" {
+		t.Fatalf("%v %+v", err, out)
 	}
+	var p paidAuth
 	_ = decodeX402Header(e.paidHeader, &p)
 	if _, ok := p.Accepted["extra"]; ok {
 		t.Fatal("accepted gained an extra the merchant did not send")
 	}
-	h, _ := evm.HashEIP3009Authorization(p.Payload.Authorization, big.NewInt(84532), sepoliaUSDC, "USDC", "2")
+	// MockUSDC's domain: its name(), version "2" (its version() reverts).
+	h, _ := evm.HashEIP3009Authorization(p.Payload.Authorization, big.NewInt(84532), mockUSDC, "USD Coin", "2")
 	if recoverSig(t, h, p.Payload.Signature) != e.signer.Address() {
-		t.Fatal("not signed under the Base Sepolia USDC domain")
+		t.Fatal("not signed under MockUSDC's domain")
 	}
+
+	circle := x402PayEnv(t, x402Opts{chainID: 84532, challenge: sepoliaChallenge(circleSepoliaUSDC, map[string]any{"name": "USDC", "version": "2"})})
+	_, err = circle.pay(payForProductInput{})
+	if err == nil || !strings.Contains(err.Error(), "not the protocol's payment token "+mockUSDC) || !strings.Contains(err.Error(), "nothing was paid") {
+		t.Fatalf("Circle USDC on a MockUSDC router: %v", err)
+	}
+	if _, paid, _, _ := circle.calls(); paid != 0 {
+		t.Fatal("paid an asset the router does not count")
+	}
+}
+
+func TestPayExternalX402_MainnetRouterMustPayBaseUSDC(t *testing.T) {
+	e := x402PayEnv(t, x402Opts{})
+	e.setOpts(func(o *extOpts) { o.routerToken = common.HexToAddress(mockUSDC) })
+	_, err := e.pay(payForProductInput{})
+	if err == nil || !strings.Contains(err.Error(), "not Base USDC") || !strings.Contains(err.Error(), "nothing was paid") {
+		t.Fatalf("got %v", err)
+	}
+	if probes, paid, _, _ := e.calls(); probes != 0 || paid != 0 {
+		t.Fatalf("probes %d paid %d", probes, paid)
+	}
+}
+
+func TestPayExternalX402_DomainFallbackReadsTokenName(t *testing.T) {
+	t.Run("name from the token", func(t *testing.T) {
+		e := x402PayEnv(t, x402Opts{chainID: 84532, challenge: sepoliaChallenge(mockUSDC, nil)})
+		e.setOpts(func(o *extOpts) { o.tokenName = "Mock Dollar" })
+		if _, err := e.pay(payForProductInput{}); err != nil {
+			t.Fatal(err)
+		}
+		var p paidAuth
+		_ = decodeX402Header(e.paidHeader, &p)
+		h, _ := evm.HashEIP3009Authorization(p.Payload.Authorization, big.NewInt(84532), mockUSDC, "Mock Dollar", "2")
+		if recoverSig(t, h, p.Payload.Signature) != e.signer.Address() {
+			t.Fatal("domain name not read from the token")
+		}
+	})
+	t.Run("extra wins", func(t *testing.T) {
+		e := x402PayEnv(t, x402Opts{chainID: 84532, challenge: sepoliaChallenge(mockUSDC, map[string]any{"name": "Merchant Says", "version": "3"})})
+		e.setOpts(func(o *extOpts) { o.tokenName = "-" })
+		if _, err := e.pay(payForProductInput{}); err != nil {
+			t.Fatal(err)
+		}
+		var p paidAuth
+		_ = decodeX402Header(e.paidHeader, &p)
+		h, _ := evm.HashEIP3009Authorization(p.Payload.Authorization, big.NewInt(84532), mockUSDC, "Merchant Says", "3")
+		if recoverSig(t, h, p.Payload.Signature) != e.signer.Address() {
+			t.Fatal("extra.name/version not used")
+		}
+	})
+	t.Run("name unreadable", func(t *testing.T) {
+		e := x402PayEnv(t, x402Opts{chainID: 84532, challenge: sepoliaChallenge(mockUSDC, nil)})
+		e.setOpts(func(o *extOpts) { o.tokenName = "-" })
+		_, err := e.pay(payForProductInput{})
+		if err == nil || !strings.Contains(err.Error(), "name()") || !strings.Contains(err.Error(), "nothing was paid") {
+			t.Fatalf("got %v", err)
+		}
+		if _, paid, _, _ := e.calls(); paid != 0 {
+			t.Fatal("paid without a domain")
+		}
+		if entries, _ := listOutbox(e.outbox()); len(entries) != 0 {
+			t.Fatalf("outbox kept %d entries for an unsigned payment", len(entries))
+		}
+	})
 }
 
 func TestPayExternalX402_ReportRetriedOn503And429(t *testing.T) {

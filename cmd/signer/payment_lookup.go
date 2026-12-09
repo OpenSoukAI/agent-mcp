@@ -27,18 +27,19 @@ import (
 
 var authorizationUsedTopic = crypto.Keccak256Hash([]byte("AuthorizationUsed(address,bytes32)"))
 
-// usdcByChain is the USDC token external purchases pay in, per chain.
-var usdcByChain = map[int64]common.Address{
-	8453:  baseUSDC,
-	84532: common.HexToAddress("0x036CbD53842c5426634e7929541eC2318f3dCF7e"),
-}
-
-func usdcFor(chainID int64) (common.Address, error) {
-	a, ok := usdcByChain[chainID]
-	if !ok {
-		return common.Address{}, fmt.Errorf("chain %d has no known USDC token", chainID)
+// entryToken is the token an outbox entry's authorization was signed over. Entries without one
+// are Bitrefill's, which pays Base USDC.
+func entryToken(e outboxEntry) (common.Address, error) {
+	if e.Token == "" {
+		if e.Provider == "" {
+			return baseUSDC, nil
+		}
+		return common.Address{}, errors.New("outbox entry names no payment token")
 	}
-	return a, nil
+	if !common.IsHexAddress(e.Token) {
+		return common.Address{}, errors.New("outbox entry has an invalid payment token")
+	}
+	return common.HexToAddress(e.Token), nil
 }
 
 type paymentChain interface {
@@ -257,7 +258,7 @@ func authorizationExpiredUnused(ctx context.Context, c paymentChain, e outboxEnt
 	if err != nil {
 		return false, err
 	}
-	usdc, err := usdcFor(e.ChainID)
+	usdc, err := entryToken(e)
 	if err != nil {
 		return false, err
 	}
@@ -423,7 +424,7 @@ func advanceAwaiting(ctx context.Context, env flushEnv, e *outboxEntry) {
 		e.LastError = err.Error()
 		return
 	}
-	usdc, err := usdcFor(env.chainID)
+	usdc, err := entryToken(*e)
 	if err != nil {
 		e.LastError = err.Error()
 		return
