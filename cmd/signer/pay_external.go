@@ -114,6 +114,9 @@ func payExternal(ctx context.Context, in payForProductInput, tok decodedAttribut
 	if err != nil {
 		return fail(err)
 	}
+	if settlement.Provider == externalProviderX402 {
+		return payExternalX402(ctx, in, tok, rawToken, key, chainID, apiBase, settlement)
+	}
 	agentID, err := externalEarlyRefusal(in, tok, key)
 	if err != nil {
 		return fail(err)
@@ -166,6 +169,9 @@ func payExternal(ctx context.Context, in payForProductInput, tok decodedAttribut
 			return fail(fmt.Errorf("cannot rule out an earlier purchase with this idempotency_key: the outbox at %s has an unreadable entry (%v). Inspect that directory, then retry; nothing was paid", dir, err))
 		}
 		if found {
+			if prior.Provider == externalProviderX402 {
+				return fail(errors.New("this idempotency_key was already used for an x402 purchase; use a new idempotency_key for this Bitrefill purchase; nothing was paid"))
+			}
 			return p.resume(ctx, prior)
 		}
 	}
@@ -288,6 +294,16 @@ func (p *extPurchase) authorize(ctx context.Context, in payForProductInput, agen
 }
 
 func (p *extPurchase) signTransfer(ctx context.Context, payer common.Address, nonceHex string, validBefore int64, req x402types.PaymentRequirements) (string, error) {
+	payload, err := p.transferPayload(ctx, payer, nonceHex, validBefore, req)
+	if err != nil {
+		return "", err
+	}
+	return encodeX402Header(x402types.PaymentPayload{X402Version: 2, Payload: payload, Accepted: req})
+}
+
+// transferPayload signs an ERC-3009 TransferWithAuthorization to req.PayTo and returns the x402
+// exact EVM payload. The token's EIP-712 name and version come from req.Extra.
+func (p *extPurchase) transferPayload(ctx context.Context, payer common.Address, nonceHex string, validBefore int64, req x402types.PaymentRequirements) (map[string]any, error) {
 	authz := evm.ExactEIP3009Authorization{
 		From: payer.Hex(), To: common.HexToAddress(req.PayTo).Hex(), Value: req.Amount,
 		ValidAfter: "0", ValidBefore: strconv.FormatInt(validBefore, 10), Nonce: nonceHex,
@@ -297,22 +313,18 @@ func (p *extPurchase) signTransfer(ctx context.Context, payer common.Address, no
 	chainID := big.NewInt(p.chainID)
 	digest, err := evm.HashEIP3009Authorization(authz, chainID, req.Asset, name, version)
 	if err != nil {
-		return "", fmt.Errorf("hash erc3009: %w", err)
+		return nil, fmt.Errorf("hash erc3009: %w", err)
 	}
 	td, err := erc3009TransferTypedData(authz, chainID, req.Asset, name, version)
 	if err != nil {
-		return "", fmt.Errorf("build typed data: %w", err)
+		return nil, fmt.Errorf("build typed data: %w", err)
 	}
 	sig, err := signTyped(ctx, p.key, td, digest)
 	if err != nil {
-		return "", fmt.Errorf("sign erc3009: %w", err)
+		return nil, fmt.Errorf("sign erc3009: %w", err)
 	}
 	sig[64] += 27
-	return encodeX402Header(x402types.PaymentPayload{
-		X402Version: 2,
-		Payload:     (&evm.ExactEIP3009Payload{Signature: "0x" + hex.EncodeToString(sig), Authorization: authz}).ToMap(),
-		Accepted:    req,
-	})
+	return (&evm.ExactEIP3009Payload{Signature: "0x" + hex.EncodeToString(sig), Authorization: authz}).ToMap(), nil
 }
 
 func (p *extPurchase) resume(ctx context.Context, prior outboxEntry) (*sdkmcp.CallToolResult, payForProductOutput, error) {
@@ -360,7 +372,7 @@ func (p *extPurchase) finish(ctx context.Context, hint common.Hash, acceptedAt t
 		if err != nil {
 			return nil, payForProductOutput{}, mayHaveMoved(e.InvoiceID, err.Error())
 		}
-		h, found, lookupErr, err := awaitPaymentTx(ctx, p.env.chain, common.HexToAddress(e.Payer), nonce, e.FromBlock, hint, txLookupBudget)
+		h, found, lookupErr, err := awaitPaymentTx(ctx, p.env.chain, baseUSDC, common.HexToAddress(e.Payer), nonce, e.FromBlock, hint, txLookupBudget)
 		if err != nil {
 			return nil, payForProductOutput{}, mayHaveMoved(e.InvoiceID, "payment lookup: "+shortErr(err))
 		}
