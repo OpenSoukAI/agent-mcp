@@ -130,6 +130,9 @@ signature over 32 raw bytes; CDP signs messages only as text, and raw bytes only
 sign-hash endpoint, which no policy can restrict. Run merchant tools with `SIGNER_BACKEND=privy`,
 `kms` or local.
 
+`reply_to_review` also signs an EIP-712 `MerchantReply`, which no policy here allows, so it runs
+only with `SIGNER_BACKEND=kms` or local.
+
 At boot, the signer first lists every project-scoped policy (`GET /v2/policy-engine/policies
 ?scope=project`, paginating through `nextPageToken`) and refuses boot if any rule's action is
 "accept", naming the policy id and the operation. A reject-only project policy, or none at all,

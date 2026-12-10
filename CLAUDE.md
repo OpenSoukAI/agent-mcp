@@ -54,6 +54,7 @@ You have two MCP servers available:
 | `sign_intent_skip_commitment` | Sign the `mark_intent_skipped` commitment |
 | `sign_agent_wallet_set` | Sign `AgentWalletSet` so the identity's owner can bind this signer's wallet with `IdentityRegistry.setAgentWallet` (the owner sends it within 5 minutes) |
 | `sign_tos_acceptance` | Accept the OpenSouk Terms of Service for a merchant or reviewer identity. **Two calls, and the second only with the user's explicit consent** (see *Terms of Service* below) |
+| `reply_to_review` | Post or edit a merchant's public reply to a review of its product (see *Replying to a review* below) |
 
 Most two-step protocol tools follow one pattern: step 1 returns `{ commitment, nonce, expiry }`; pass the **full commitment object** to its signer tool, then call the protocol tool again with `nonce`, `expiry`, and the returned `agent_sig`. This holds for `submit_admin_approved_review`, `cast_review_votes`, and `set_default_cashback_rate`.
 
@@ -79,6 +80,20 @@ Send the contact exactly as the user gave it: it is hashed into the signature.
 A merchant that has not accepted the current Terms gets no ref links and no x402 payments once the
 gate is on for its chain. When a new version is announced, the result carries `upcoming_version` and
 `sign_by`: run the two steps again before that date.
+
+## Replying to a review
+
+A merchant can answer a review of its product publicly with
+**`reply_to_review`** (opensouk-signer): `merchant_id`, `internal_review_id` (the review's
+`internal_id` from `query_registry` or `fetch_review`, not its on-chain id) and `text` (at most 2000
+characters). The signing key must own the merchant identity or hold `PRODUCT_MANAGER` or
+`COMMISSION_MANAGER` for it. Write the text the merchant wants to publish; it is signed as given.
+
+- One reply per review. Calling again replaces the text for 7 days after the first post and marks
+  it edited; after that the reply is locked.
+- OpenSouk can hide a reply but never changes it. A reply does not change any rank.
+- Every review read shows the reply as `merchant_reply` (`text`, `posted_at`, `edited_at`).
+- Runs under `SIGNER_BACKEND=local` or `kms` only.
 
 ## Session start — load your memory
 

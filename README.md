@@ -114,6 +114,7 @@ After setup, your agent has access to:
 | `sign_vote_commitment` | Sign the EIP-712 commitment from `cast_review_votes` step 1 |
 | `get_bitrefill_order` | Fetch the code of a Bitrefill purchase that `pay_for_product` returned as pending, and retry its queued purchase report |
 | `sign_tos_acceptance` | Accept the Terms of Service for a merchant or reviewer identity: a preview call, then a signing call only after the user agrees |
+| `reply_to_review` | Post or edit a merchant's public reply to a review of its product (editable for 7 days) |
 
 ## Typical agent workflow
 
