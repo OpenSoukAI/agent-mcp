@@ -107,11 +107,14 @@ type extOpts struct {
 	status        func(e *extEnv) string    // status body; default delivered
 	statusCode    int                       // status route HTTP code; default 200
 	inspectOnPaid func(e *extEnv)
-	rpcPath       string // BASE_RPC_URL path; default /rpc
-	rpcDeadAfter  bool   // once paid, the RPC drops every connection
-	facRetryAfter string // Retry-After on a facilitator 503
-	create401     int    // invoice creates answered 401 before the normal reply; -1 always
-	status401     int    // status reads answered 401 before the normal reply; -1 always
+	rpcPath       string         // BASE_RPC_URL path; default /rpc
+	rpcDeadAfter  bool           // once paid, the RPC drops every connection
+	facRetryAfter string         // Retry-After on a facilitator 503
+	create401     int            // invoice creates answered 401 before the normal reply; -1 always
+	status401     int            // status reads answered 401 before the normal reply; -1 always
+	usdc          common.Address // token of the AuthorizationUsed log; default Base USDC
+	routerToken   common.Address // SplitRouter.usdc(); default usdc
+	tokenName     string         // token name(); default "USD Coin"; "-" reverts
 }
 
 type extEnv struct {
@@ -136,6 +139,7 @@ type extEnv struct {
 	signIns                                      int
 	create401Left, status401Left                 int
 	sleeps                                       []time.Duration
+	tokenCalls                                   []string
 }
 
 // unauthorized answers 401 while *left is nonzero; -1 never runs out.
@@ -385,6 +389,9 @@ func resetExtGlobals(t *testing.T) {
 		pubKeyCache = map[string]string{}
 		pubKeySetCache = map[string]map[uint8]string{}
 		pubKeyCacheMu.Unlock()
+		routerTokenMu.Lock()
+		routerTokenCache = map[string]common.Address{}
+		routerTokenMu.Unlock()
 	}
 	reset()
 	orig := signerSpendPolicy
@@ -402,8 +409,12 @@ func resetExtGlobals(t *testing.T) {
 func (e *extEnv) authLog() *types.Log {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	usdc := e.opts.usdc
+	if usdc == (common.Address{}) {
+		usdc = baseUSDC
+	}
 	return &types.Log{
-		Address:     baseUSDC,
+		Address:     usdc,
 		Topics:      []common.Hash{authorizationUsedTopic, common.BytesToHash(e.payer.Bytes()), e.nonce},
 		Data:        []byte{},
 		BlockNumber: 1001,
@@ -456,6 +467,34 @@ func (e *extEnv) serveRPC(w http.ResponseWriter, r *http.Request) {
 		d := call.Input
 		if d == "" {
 			d = call.Data
+		}
+		if tm, err := tokenReadABI.MethodById(common.FromHex(d)[:4]); err == nil {
+			e.mu.Lock()
+			e.tokenCalls = append(e.tokenCalls, tm.Name)
+			rt, name := e.opts.routerToken, e.opts.tokenName
+			if rt == (common.Address{}) {
+				rt = e.opts.usdc
+			}
+			if rt == (common.Address{}) {
+				rt = baseUSDC
+			}
+			e.mu.Unlock()
+			if tm.Name == "usdc" {
+				out, _ := tm.Outputs.Pack(rt)
+				reply("0x" + common.Bytes2Hex(out))
+				return
+			}
+			if name == "-" {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": 3, "message": "execution reverted"}})
+				return
+			}
+			if name == "" {
+				name = "USD Coin"
+			}
+			out, _ := tm.Outputs.Pack(name)
+			reply("0x" + common.Bytes2Hex(out))
+			return
 		}
 		m, err := identityRegistryABI.MethodById(common.FromHex(d)[:4])
 		if err != nil {

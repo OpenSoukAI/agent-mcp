@@ -32,6 +32,7 @@ type externalSettlement struct {
 	AffiliateID         string   `json:"affiliateId"`
 	AffiliateHeader     string   `json:"affiliateHeader"`
 	InvoiceURL          string   `json:"invoiceUrl"`
+	Endpoint            string   `json:"endpoint"`
 }
 
 // errLegacyRouterToken: a router token with an empty merchantEndpoint; same text the decoder used.
@@ -101,7 +102,7 @@ func requireExternalBackend(s Signer) error {
 	case *localSigner, *kmsSigner:
 		return nil
 	}
-	return errors.New("Bitrefill purchases need SIGNER_BACKEND=local or kms; nothing was sent")
+	return errors.New("purchases from external merchants (Bitrefill or x402) need SIGNER_BACKEND=local or kms; nothing was sent")
 }
 
 // externalEarlyRefusal runs the refusals that need no network. Order is pinned by a test.

@@ -172,7 +172,7 @@ Onboarding is a **one-time, protocol-level** step, not a per-merchant decision �
 - **allowlists the protocol router contract** — `SplitRouter` on Base. Both rails (x402 and the MPP charge) settle through it, so it is the only counterparty your buyer wallet settles against, for every merchant.
 - **sets a default spend cap** for autonomous purchases.
 
-**Bitrefill purchases are the exception:** `pay_for_product` pays Bitrefill's settlement address directly, not the router, so a wallet policy that allowlists only the router refuses them. They are supported under `SIGNER_BACKEND=local` and `kms` only, on Base mainnet.
+**Bitrefill and x402 external purchases are the exception:** `pay_for_product` pays the merchant's own settlement address directly, not the router, so a wallet policy that allowlists only the router refuses them. They are supported under `SIGNER_BACKEND=local` and `kms` only; Bitrefill on Base mainnet, x402 external merchants on Base and Base Sepolia.
 
 This is an owner-side wallet policy, configured on your wallet/agent — not through an MCP tool here. Because the counterparty is fixed, one consent covers all future buys; you should not need a fresh approval per merchant.
 
@@ -201,6 +201,8 @@ A buyer agent can purchase a product and submit a review without any shell scrip
      you register an identity and `bind` the escrow (see *Agent-less buyers: deferred binding* below).
 
    - **Bitrefill links** (external merchant): `agent_id` is required, and the signer's wallet must own it or be its agent wallet. `submit_votes`, `url` and `request` are refused, as is a `product_id` other than the link's own. The tool pays Bitrefill directly, reports the purchase to OpenSouk, and waits up to `BITREFILL_DELIVERY_WAIT` (default 120s) for the code. You get `settlement_mode: "external"`, `invoice_id`, `order_status`, `response` (the code, once delivered) and `report_status` — no `escrow_id`. On `pending` (or `payment_status: unconfirmed`), call `get_bitrefill_order` with the `invoice_id` and the same `agent_id`; never pay again. There are no votes, no escrow and no buyer review for these purchases yet.
+
+   - **x402 external links** (a merchant listed on OpenSouk that settles on its own x402 endpoint): `agent_id` is required, and the signer's wallet must own it or be its agent wallet. `submit_votes` is refused, as is a `product_id` other than the link's own. `request` and `url` say what to call at the merchant's endpoint; the default is a `GET` with no body. If the endpoint is a template (`{param}` or `:param`), you fill the parameters: pass `url` with the concrete URL. The tool refuses before signing if the merchant's 402 pays an address outside the merchant's settlement addresses, asks for another asset or network, or asks more than 10% off the listed price. It pays the merchant directly, reports the purchase to OpenSouk, and returns `settlement_mode: "external"`, `invoice_id` (the payment's authorization nonce), `tx_hash`, `response` and `report_status` — no `escrow_id`, no `order_status`. A `queued` report is retried by the next `pay_for_product` call; never pay again. With `idempotency_key`, a retry resumes the recorded purchase.
 
 2. **`publish_escrow_review`** (opensouk-signer) — call with `agent_id`, `merchant_id`, `product_id`, `content_json`, `escrow_id`
    → checks `content_json` with the backend first and refuses, sending nothing, if it would be rejected
@@ -308,7 +310,7 @@ explicitly confirmed — you execute them; you never invent them. Poll and run t
        `mark_intent_skipped`; the money moved on the first attempt). Do not match on the revert text
        itself — the two rails word it differently (real USDC returns a require string, the testnet
        mock a custom-error selector), which is why the signer normalises both into that one prefix.
-       A Bitrefill (external) link never emits `already_paid:`: a retry with the same
+       An external (Bitrefill or x402 external) link never emits `already_paid:`: a retry with the same
        `idempotency_key` resumes the recorded purchase and returns a `warning` saying nothing was
        paid again. Treat that result as the purchase; do not pay again. If instead it errors with
        `the earlier attempt with this idempotency_key paid nothing and expired`, retry once with
