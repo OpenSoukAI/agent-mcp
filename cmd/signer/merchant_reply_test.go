@@ -163,3 +163,18 @@ func TestReplyToReview_ConflictCarriesAdvice(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestReplyToReview_ForbiddenLeadsWithTheBackendsReason(t *testing.T) {
+	var got capturedRequest
+	srv := fakeBackend(t, http.StatusForbidden, `{"error":"signer 0xabc does not own merchant 4 or hold a role that allows replies","code":"not_merchant"}`, &got)
+	useFakeBackend(t, srv, "4")
+	_, _, err := handleReplyToReview(t.Context(), nil, replyToReviewInput{MerchantID: "4", InternalReviewID: "77", Text: "x"})
+	if err == nil || restStatus(err) != http.StatusForbidden {
+		t.Fatalf("err = %v", err)
+	}
+	msg := err.Error()
+	_, advice, _ := strings.Cut(msg, " — ")
+	if !strings.Contains(msg, "does not own merchant 4") || !strings.HasPrefix(advice, "the message above says which check failed") {
+		t.Fatalf("a 403 for another reason must lead with the backend's reason, not the unclaimed case: %v", err)
+	}
+}

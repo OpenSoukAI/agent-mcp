@@ -171,8 +171,9 @@ func handleReplyToReview(ctx context.Context, _ *sdkmcp.CallToolRequest, in repl
 	path := "/v1/merchant/review-reply?chain_id=" + strconv.FormatInt(chainID, 10)
 	err = callAuthedInto(ctx, tool, http.MethodPost, path, raw, merchantID, map[int]string{
 		http.StatusServiceUnavailable: "merchant replies are not enabled on this backend yet",
-		http.StatusForbidden: "an unclaimed OpenSouk page cannot reply until its merchant claims it; a reply is signed by the owner " +
-			"or a product or commission manager, and only to reviews of its own products; the message above says which check failed",
+		http.StatusForbidden: "the message above says which check failed: the signer must own the merchant or hold a product " +
+			"or commission manager role, the review must be of this merchant's products, and an unclaimed OpenSouk page " +
+			"cannot reply until its merchant claims it",
 		http.StatusNotFound: "check merchant_id and internal_review_id (the review's internal_id, not its on-chain id)",
 		http.StatusConflict: "a reply can be edited for 7 days after it is first posted and not while OpenSouk has hidden it; " +
 			"the message above says which",
