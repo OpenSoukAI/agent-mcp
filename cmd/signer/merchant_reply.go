@@ -22,7 +22,7 @@ import (
 
 // ── reply_to_review ─────────────────────────────────────────────────────────────
 //
-// A claimed merchant's public reply to a review of its product. The backend stores the EIP-712
+// A merchant's public reply to a review of its product. The backend stores the EIP-712
 // MerchantReply signature with the text, so the reply is the merchant's own words: OpenSouk can
 // hide it but not change it. The type is frozen; testdata/merchant_reply_vectors.json is copied
 // from the backend's internal/signing and pins it.
@@ -171,8 +171,8 @@ func handleReplyToReview(ctx context.Context, _ *sdkmcp.CallToolRequest, in repl
 	path := "/v1/merchant/review-reply?chain_id=" + strconv.FormatInt(chainID, 10)
 	err = callAuthedInto(ctx, tool, http.MethodPost, path, raw, merchantID, map[int]string{
 		http.StatusServiceUnavailable: "merchant replies are not enabled on this backend yet",
-		http.StatusForbidden: "only a merchant that claimed its OpenSouk page can reply, signed by its owner or a product or " +
-			"commission manager, and only to reviews of its own products; the message above says which check failed",
+		http.StatusForbidden: "an unclaimed OpenSouk page cannot reply until its merchant claims it; a reply is signed by the owner " +
+			"or a product or commission manager, and only to reviews of its own products; the message above says which check failed",
 		http.StatusNotFound: "check merchant_id and internal_review_id (the review's internal_id, not its on-chain id)",
 		http.StatusConflict: "a reply can be edited for 7 days after it is first posted and not while OpenSouk has hidden it; " +
 			"the message above says which",
