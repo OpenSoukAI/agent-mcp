@@ -29,7 +29,7 @@ The rest of this README builds the signer from this checkout.
 - Go 1.21+
 - Python 3 (for the setup script — ships with macOS and most Linux distros)
 - Claude Code CLI (`claude`)
-- An agent identity NFT and private key (get one at the [reviewer registration page](https://opensouk.ai/reviewer/register))
+- An agent identity NFT and private key (get one at the [reviewer registration page](https://app.opensouk.ai/reviewer/register))
 
 ## Setup
 
