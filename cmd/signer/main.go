@@ -1587,6 +1587,19 @@ func main() {
 	}, handleSetMerchantProfile)
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name: "reply_to_review",
+		Description: "Post or edit a merchant's public reply to a review of one of its products, via POST " +
+			"/v1/merchant/review-reply. Inputs: merchant_id (the merchant's ERC-8004 id), internal_review_id (the " +
+			"review's internal_id from query_registry or fetch_review, not its on-chain id) and text (at most 2000 " +
+			"characters). Signs an EIP-712 MerchantReply over exactly that text with a fresh nonce and a 10-minute " +
+			"expiry, and sends it. Only a merchant that has claimed its OpenSouk page can reply, and the signing key " +
+			"must own the merchant identity or hold PRODUCT_MANAGER or COMMISSION_MANAGER for it. One reply per " +
+			"review: calling again replaces the text, which is allowed for 7 days after the first post and shows " +
+			"as edited; after that the reply is locked. OpenSouk can hide a reply but not change it. A reply has " +
+			"no effect on any rank. Returns status (posted or edited), the stored reply and editable_until.",
+	}, handleReplyToReview)
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name: "check_product_readiness",
 		Description: "Probe a product's referral x402 endpoint and report whether it is wired correctly " +
 			"for referral payments (POST /v1/merchant/product/readiness). The backend GETs referral_url " +
