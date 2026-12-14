@@ -158,6 +158,7 @@ type restStatusError struct {
 	Status int
 	Detail string // the backend's own message where it gave one
 	Advice string
+	Body   []byte // the raw response, for a tool that reads fields beyond "error"
 }
 
 func (e *restStatusError) Error() string {
@@ -199,7 +200,7 @@ func restError(tool string, status int, raw []byte, advice map[int]string) error
 	if status == http.StatusConflict && strings.Contains(detail, "is already used by product") {
 		msg = "another of this merchant's products uses that path; call again with an endpoint_url with a path no other product uses"
 	}
-	return &restStatusError{Tool: tool, Status: status, Detail: detail, Advice: msg}
+	return &restStatusError{Tool: tool, Status: status, Detail: detail, Advice: msg, Body: raw}
 }
 
 // genericRESTAdvice covers the statuses that mean the same thing on every authenticated

@@ -1646,6 +1646,22 @@ func main() {
 	}, handleSetProductActive)
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name: "switch_listings_to_referral",
+		Description: "For a merchant that claimed a page OpenSouk listed for it: move every listed product " +
+			"to its referral URL in one call (POST /v1/merchant/switch-to-referral). Pass merchant_id (the " +
+			"claimed listing's merchant id, also when you linked your own identity to it) and products, a list " +
+			"of {product_id, endpoint_url} with the new referral URL of each product. Every live product must " +
+			"be listed; turn a product you do not move off first with set_product_active. The backend probes " +
+			"every new URL; it switches only when all are ready and dry_run is false. dry_run defaults to " +
+			"true: run it first, read each product's ready and problems, then run again with dry_run false. " +
+			"Product ids, reviews and rank stay the same, and old ref links keep working. No on-chain state " +
+			"changes and no transaction is sent. Afterwards set a commission per product with " +
+			"set_product_commission: these products start at 0. A listing that is not paid in USDC on this " +
+			"chain cannot switch and stays external. The signing key must own merchant_id or hold " +
+			"PRODUCT_MANAGER for it. The result carries next_step.",
+	}, handleSwitchListingsToReferral)
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name: "get_bitrefill_order",
 		Description: "Fetch the code of a Bitrefill purchase that pay_for_product returned as pending (order_status " +
 			"\"pending\"). Pass the invoice_id from that result and the same agent_id: the paying wallet must be the " +
