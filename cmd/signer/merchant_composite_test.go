@@ -253,3 +253,19 @@ func TestProductMetadataBody_OmitsWhatWasNotGiven(t *testing.T) {
 		t.Errorf("full body = %v", full)
 	}
 }
+
+// after a listed_page refusal a retry is refused the same way, so the state names the way out instead.
+func TestProductSyncFailed_ListedPageIsFinal(t *testing.T) {
+	refusal := restError("add_product", http.StatusConflict,
+		[]byte(`{"error":"listed","code":"listed_page","page_merchant_id":7}`), nil)
+	msg := productSyncFailed(addProductOutput{TxHash: "0xfeed", ProductID: "0x0e"}, refusal).Error()
+
+	for _, want := range []string{"0xfeed", "NOT discoverable", "does not help", "set_product_active", "0x0e"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("listed_page sync failure does not mention %q: %s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "Call add_product again with the same product_id") {
+		t.Errorf("listed_page sync failure still advises a retry: %s", msg)
+	}
+}
