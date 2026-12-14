@@ -955,7 +955,12 @@ func handlePayForProduct(
 		return nil, payForProductOutput{}, fmt.Errorf("attribution token is for chain %d, but this signer is configured for chain %d", tok.ChainID, chainIDInt)
 	}
 	if tok.MerchantEndpoint == "" {
-		return payExternal(ctx, in, tok, attributionToken, keySigner, chainIDInt, apiBase)
+		res, out, err := payExternal(ctx, in, tok, attributionToken, keySigner, chainIDInt, apiBase)
+		var routed *routerEndpointError
+		if !errors.As(err, &routed) {
+			return res, out, err
+		}
+		tok.MerchantEndpoint = routed.endpoint
 	}
 	// pay the link's product at the token's endpoint, or a sibling at the endpoint the
 	// catalogue names for it — same token either way.

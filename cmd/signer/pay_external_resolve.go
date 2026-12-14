@@ -38,6 +38,13 @@ type externalSettlement struct {
 // errLegacyRouterToken: a router token with an empty merchantEndpoint; same text the decoder used.
 var errLegacyRouterToken = errors.New("attribution token missing merchantEndpoint")
 
+// routerEndpointError: an empty-endpoint token whose product now settles through the router
+// (a listing switched to referral after the link was minted). The backend names the product's
+// current endpoint; the caller pays it as a router purchase.
+type routerEndpointError struct{ endpoint string }
+
+func (e *routerEndpointError) Error() string { return "ref link settles through the router" }
+
 // fetchExternalSettlement asks the backend what an empty-endpoint token settles as. The 200 body
 // echoes the raw token, so no error here ever carries a response body or the token.
 func fetchExternalSettlement(ctx context.Context, client *http.Client, apiBase string, chainID int64, rawToken string) (externalSettlement, error) {
@@ -67,12 +74,16 @@ func fetchExternalSettlement(ctx context.Context, client *http.Client, apiBase s
 	switch resp.StatusCode {
 	case http.StatusOK:
 		var parsed struct {
-			Settlement *externalSettlement `json:"settlement"`
+			Settlement       *externalSettlement `json:"settlement"`
+			MerchantEndpoint string              `json:"merchantEndpoint"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
 			return externalSettlement{}, errors.New("ref link lookup returned an unreadable response; nothing was paid")
 		}
 		if parsed.Settlement == nil || parsed.Settlement.Mode != "external" {
+			if u, err := url.Parse(parsed.MerchantEndpoint); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" {
+				return externalSettlement{}, &routerEndpointError{endpoint: parsed.MerchantEndpoint}
+			}
 			return externalSettlement{}, errLegacyRouterToken
 		}
 		return *parsed.Settlement, nil

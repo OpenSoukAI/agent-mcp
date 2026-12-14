@@ -33,7 +33,8 @@ func TestFetchExternalSettlement_Statuses(t *testing.T) {
 		legacy  bool
 	}{
 		{"external", 200, `{"token":"` + extTestToken + `","settlement":` + extTestSettlementJSON() + `}`, true, "", false},
-		{"router", 200, `{"token":"` + extTestToken + `","merchantEndpoint":"https://m.example/x"}`, false, "", true},
+		{"router no endpoint", 200, `{"token":"` + extTestToken + `","merchantEndpoint":""}`, false, "", true},
+		{"router bad endpoint", 200, `{"token":"` + extTestToken + `","merchantEndpoint":"ftp://m.example/x"}`, false, "", true},
 		{"404", 404, `{"error":"product not available"}`, false, "product not available", false},
 		{"403", 403, `{"code":"merchant_not_trading","fix":"accept the terms"}`, false, "accept the terms", false},
 		{"400", 400, `{"error":"invalid token"}`, false, "ref link rejected", false},
@@ -234,5 +235,17 @@ func TestCheckAgentController(t *testing.T) {
 	err = checkAgentController(ctx, extCaller{ownerErr: errors.New("dial tcp: refused")}, reg, id, w)
 	if err == nil || strings.Contains(err.Error(), "does not exist") {
 		t.Fatalf("rpc failure must not read as missing agent: %v", err)
+	}
+}
+
+func TestFetchExternalSettlement_RouterEndpoint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"token":"` + extTestToken + `","merchantEndpoint":"https://m.example/ref/x"}`))
+	}))
+	defer srv.Close()
+	_, err := fetchExternalSettlement(context.Background(), srv.Client(), srv.URL, 8453, extTestToken)
+	var routed *routerEndpointError
+	if !errors.As(err, &routed) || routed.endpoint != "https://m.example/ref/x" {
+		t.Fatalf("want router endpoint https://m.example/ref/x, got %v", err)
 	}
 }
