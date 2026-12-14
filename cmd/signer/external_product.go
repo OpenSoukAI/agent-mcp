@@ -11,7 +11,10 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
-const externalProviderBitrefill = "bitrefill"
+const (
+	externalProviderBitrefill = "bitrefill"
+	externalProviderX402      = "x402"
+)
 
 var externalSlugRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,127}$`)
 
@@ -19,6 +22,12 @@ var externalSlugRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,127}$`)
 // extmerchant.ProductID.
 func externalProductID(provider, slug, packageValue string) [32]byte {
 	return crypto.Keccak256Hash([]byte("external:" + provider + ":" + slug + ":" + packageValue))
+}
+
+// externalEndpointProductID derives the product ID of an x402 product from its canonical
+// endpoint; mirrors backend extmerchant.EndpointProductID.
+func externalEndpointProductID(endpoint string) [32]byte {
+	return crypto.Keccak256Hash([]byte("external:" + externalProviderX402 + ":" + endpoint))
 }
 
 func validateExternalSlug(slug string) error {

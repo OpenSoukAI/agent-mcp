@@ -465,22 +465,30 @@ func (c *bitrefillClient) pay(ctx context.Context, invoiceID, paymentHeader stri
 	if err != nil {
 		return bitrefillPayResult{}, err
 	}
-	res := bitrefillPayResult{Status: status, LatencyMS: c.now().Sub(start).Milliseconds()}
+	return bitrefillPayResult{Status: status, LatencyMS: c.now().Sub(start).Milliseconds(), TxHint: paymentResponseTx(hdr)}, nil
+}
+
+// paymentResponseTx is the transaction named in the PAYMENT-RESPONSE (v2) or X-PAYMENT-RESPONSE
+// (v1) header, or the zero hash. It is only a hint: the caller confirms it on chain.
+func paymentResponseTx(hdr http.Header) common.Hash {
 	h := hdr.Get("PAYMENT-RESPONSE")
 	if h == "" {
 		h = hdr.Get("X-PAYMENT-RESPONSE")
 	}
-	if h != "" {
-		var pr struct {
-			Transaction string `json:"transaction"`
-		}
-		if decodeX402Header(h, &pr) == nil {
-			if b, err := hex.DecodeString(strings.TrimPrefix(pr.Transaction, "0x")); err == nil && len(b) == 32 {
-				res.TxHint = common.BytesToHash(b)
-			}
-		}
+	if h == "" {
+		return common.Hash{}
 	}
-	return res, nil
+	var pr struct {
+		Transaction string `json:"transaction"`
+	}
+	if decodeX402Header(h, &pr) != nil {
+		return common.Hash{}
+	}
+	b, err := hex.DecodeString(strings.TrimPrefix(pr.Transaction, "0x"))
+	if err != nil || len(b) != 32 {
+		return common.Hash{}
+	}
+	return common.BytesToHash(b)
 }
 
 type bitrefillStatus struct {

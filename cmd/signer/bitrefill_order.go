@@ -91,6 +91,9 @@ func handleGetBitrefillOrder(ctx context.Context, _ *sdkmcp.CallToolRequest, in 
 	var before outboxState
 	var warning string
 	if prior, ok, _ := readOutboxEntry(dir, chainID, in.InvoiceID); ok {
+		if prior.Provider == externalProviderX402 {
+			return fail(fmt.Errorf("invoice %s is an x402 purchase, not a Bitrefill order; its report is retried on the next pay_for_product call", in.InvoiceID))
+		}
 		before = prior.State
 	}
 	flushOutbox(ctx, p.env)

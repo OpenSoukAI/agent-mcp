@@ -64,6 +64,18 @@ claude mcp list
 
 Origins are `scheme://host` with no path. If the code is still pending, call `get_bitrefill_order`.
 
+### x402 external purchases
+
+`pay_for_product` also pays x402 merchants listed on OpenSouk that settle on their own endpoint (Base or Base
+Sepolia; `SIGNER_BACKEND=local` or `kms`). It pays the merchant's `payTo` directly with a standard x402 payment,
+after checking it against the merchant's settlement addresses, then reports the purchase to `FACILITATOR_ORIGIN`.
+
+| Variable | Default | Use |
+|---|---|---|
+| `X402_REPORT_WAIT` | `120s` | How long the tool retries a report the facilitator is not ready for (Go duration, max `10m`) |
+
+A report still queued after that is retried by the next `pay_for_product` call.
+
 Purchase reports wait in an outbox next to the response directory (`~/.config/opensouk/outbox`). A signer
 reports only the entries it recorded itself (same chain, facilitator and SplitRouter). A second signer on the
 same chain, such as a mainnet-test signer next to prod, must set its own `FACILITATOR_ORIGIN`. Set

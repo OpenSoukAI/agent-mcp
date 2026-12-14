@@ -93,6 +93,9 @@ func resetAddressCache() {
 	addrCacheMu.Lock()
 	addrCache = map[string]common.Address{}
 	addrCacheMu.Unlock()
+	routerTokenMu.Lock()
+	routerTokenCache = map[string]common.Address{}
+	routerTokenMu.Unlock()
 }
 
 // callPAR is the on-chain lookup, replaceable in tests.
