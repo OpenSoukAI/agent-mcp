@@ -70,6 +70,9 @@ Origins are `scheme://host` with no path. If the code is still pending, call `ge
 Sepolia; `SIGNER_BACKEND=local` or `kms`). It pays the merchant's `payTo` directly with a standard x402 payment,
 after checking it against the merchant's settlement addresses, then reports the purchase to `FACILITATOR_ORIGIN`.
 
+The default request is a GET with no body. When the merchant's 402 says the endpoint takes another method, the
+tool refuses before signing and returns that method with the merchant's inputs, so the agent can call again.
+
 | Variable | Default | Use |
 |---|---|---|
 | `X402_REPORT_WAIT` | `120s` | How long the tool retries a report the facilitator is not ready for (Go duration, max `10m`) |
