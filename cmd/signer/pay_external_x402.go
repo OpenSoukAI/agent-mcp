@@ -118,6 +118,7 @@ type x402Offer struct {
 	version  int
 	req      x402types.PaymentRequirements
 	resource *x402types.ResourceInfo
+	declared x402Declared
 }
 
 // parseX402Challenge reads a 402 the way the x402 client does: the v2 PAYMENT-REQUIRED header
@@ -133,7 +134,7 @@ func parseX402Challenge(hdr http.Header, body []byte) ([]x402Offer, error) {
 			return nil, fmt.Errorf("merchant's PAYMENT-REQUIRED header has x402Version %d, want 2", pr.X402Version)
 		}
 		for _, a := range pr.Accepts {
-			offers = append(offers, x402Offer{version: 2, req: a, resource: pr.Resource})
+			offers = append(offers, x402Offer{version: 2, req: a, resource: pr.Resource, declared: declaredV2(pr.Extensions)})
 		}
 	} else {
 		var v struct {
@@ -149,7 +150,7 @@ func parseX402Challenge(hdr http.Header, body []byte) ([]x402Offer, error) {
 				return nil, errors.New("merchant's x402 v1 body is not readable")
 			}
 			for _, a := range pr.Accepts {
-				offers = append(offers, x402Offer{version: 1, req: x402types.PaymentRequirements{
+				offers = append(offers, x402Offer{version: 1, declared: declaredV1(a.OutputSchema), req: x402types.PaymentRequirements{
 					Scheme: a.Scheme, Network: a.Network, Asset: a.Asset, Amount: a.MaxAmountRequired,
 					PayTo: a.PayTo, MaxTimeoutSeconds: a.MaxTimeoutSeconds, Extra: a.GetExtra(),
 				}})
@@ -160,7 +161,7 @@ func parseX402Challenge(hdr http.Header, body []byte) ([]x402Offer, error) {
 				return nil, errors.New("merchant's x402 v2 body is not readable")
 			}
 			for _, a := range pr.Accepts {
-				offers = append(offers, x402Offer{version: 2, req: a, resource: pr.Resource})
+				offers = append(offers, x402Offer{version: 2, req: a, resource: pr.Resource, declared: declaredV2(pr.Extensions)})
 			}
 		default:
 			return nil, fmt.Errorf("merchant's 402 has unsupported x402Version %d", v.X402Version)
@@ -371,6 +372,9 @@ func payExternalX402(ctx context.Context, in payForProductInput, tok decodedAttr
 	}
 	offer, err := selectX402Offer(offers, settlement.SettlementAddresses, chainID, usdc)
 	if err != nil {
+		return fail(err)
+	}
+	if err := checkX402Method(offer.declared, probe.Method); err != nil {
 		return fail(err)
 	}
 	if err := checkX402Price(ctx, &http.Client{Timeout: externalResolveTimeout}, apiBase, chainID, tok.MerchantID, tok.ProductID, offer.req.Amount); err != nil {
