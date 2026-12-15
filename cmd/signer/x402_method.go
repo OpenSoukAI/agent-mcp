@@ -3,17 +3,24 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 )
 
-// Caps on the merchant's own text in a refusal: enough for field names and example values (a 66-byte hash), too
-// little for prose addressed to the agent.
+// Limits on the merchant's own text in a refusal: enough for field names and example values,
+// including a 66-byte hash, and little for prose addressed to the agent.
 const (
-	maxInputHintBytes = 1500
+	maxInputHintBytes = 800
 	maxHintTextBytes  = 80
+	maxHintWords      = 3
+	maxHintItems      = 5  // per array
+	maxHintFields     = 20 // per object
 )
+
+var hintField = regexp.MustCompile(`^[A-Za-z0-9_.$-]{1,40}$`)
 
 var httpMethods = []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead}
 
@@ -86,7 +93,7 @@ func inputHint(input json.RawMessage) string {
 	if len(m) == 0 {
 		return ""
 	}
-	out, err := json.Marshal(cutText(m))
+	out, err := json.Marshal(trimHint(m))
 	if err != nil {
 		return ""
 	}
@@ -97,26 +104,29 @@ func inputHint(input json.RawMessage) string {
 	return s
 }
 
-// cutText shortens every string and key in a decoded JSON value.
-func cutText(v any) any {
-	short := func(s string) string {
-		c, cut := truncateUTF8(s, maxHintTextBytes)
-		if cut {
-			c += "..."
-		}
-		return c
-	}
+// trimHint applies the limits above to a decoded JSON value: a longer text becomes "(text)", and a
+// key that is not a plain field name is dropped.
+func trimHint(v any) any {
 	switch t := v.(type) {
 	case string:
-		return short(t)
-	case []any:
-		for i := range t {
-			t[i] = cutText(t[i])
+		if len(t) > maxHintTextBytes || len(strings.Fields(t)) > maxHintWords {
+			return "(text)"
 		}
+	case []any:
+		t = t[:min(len(t), maxHintItems)]
+		for i := range t {
+			t[i] = trimHint(t[i])
+		}
+		return t
 	case map[string]any:
-		out := make(map[string]any, len(t))
-		for k, e := range t {
-			out[short(k)] = cutText(e)
+		out := map[string]any{}
+		for _, k := range slices.Sorted(maps.Keys(t)) {
+			if len(out) == maxHintFields {
+				break
+			}
+			if hintField.MatchString(k) {
+				out[k] = trimHint(t[k])
+			}
 		}
 		return out
 	}
