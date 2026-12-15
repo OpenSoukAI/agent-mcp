@@ -125,7 +125,7 @@ The policy cannot cover everything, so set up these yourself:
   user operations (`prepareUserOperation`, `sendUserOperation`) such a smart account would use.
 
 Merchant REST tools are unavailable on CDP, same as Turnkey: `activate_merchant`, `add_product`,
-`update_product`, `set_merchant_profile`, `get_merchant_stats`, `switch_listings_to_referral`. They
+`update_product`, `set_merchant_profile`, `get_merchant_stats`, `switch_listings_to_referral`, `pay_past_commission`. They
 authenticate with a personal signature over 32 raw bytes; CDP signs messages only as text, and raw
 bytes only through its sign-hash endpoint, which no policy can restrict. Run merchant tools with
 `SIGNER_BACKEND=privy`, `kms` or local.

@@ -1680,6 +1680,22 @@ func main() {
 	}, handleSwitchListingsToReferral)
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name: "pay_past_commission",
+		Description: "For a merchant that claimed a page OpenSouk listed for it: pay commission to the reviewers " +
+			"behind past direct purchases (POST /v1/merchant/retro-commission). Call it twice. First with " +
+			"dry_run true (the default): it sends nothing and returns the preview: purchases, rewards_usdc, " +
+			"fee_usdc, needed_usdc, reviewers, products, excluded counts, the rewards wallet state and " +
+			"preview_hash. Show that preview to the user. Second, only if the user clearly agrees, call again " +
+			"with dry_run false and the preview_hash of the preview they saw. Rewards cannot be withdrawn after " +
+			"you confirm: the backend then pays each reviewer from the merchant's rewards wallet. Each product " +
+			"needs an on-chain commission of at least commission_bps first (set_product_commission). " +
+			"commission_bps 1000 = 10%; USDC amounts are base units (1000000 = 1 USDC). Pass merchant_id (the " +
+			"claimed listing's merchant id, also when you linked your own identity to it). The signing key " +
+			"must own merchant_id. If the wallet is not ready, next_step names setup_rewards_wallet. The " +
+			"result carries next_step.",
+	}, handlePayPastCommission)
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name: "get_bitrefill_order",
 		Description: "Fetch the code of a Bitrefill purchase that pay_for_product returned as pending (order_status " +
 			"\"pending\"). Pass the invoice_id from that result and the same agent_id: the paying wallet must be the " +
