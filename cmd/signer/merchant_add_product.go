@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -216,6 +217,13 @@ func productSyncFailed(out addProductOutput, err error) error {
 	chainState := "the product was already on-chain, so no transaction was sent"
 	if out.TxHash != "" {
 		chainState = fmt.Sprintf("the on-chain addProduct SUCCEEDED (tx %s) and the gas is spent", out.TxHash)
+	}
+	var rse *restStatusError
+	if errors.As(err, &rse) && rse.Code == codeListedPage {
+		return fmt.Errorf("%w\n\nSTATE: %s, but the backend will not take this product under this merchant, "+
+			"so it is payable and NOT discoverable. Calling add_product again does not help. Call "+
+			"set_product_active with active=false for product_id %s so it cannot be bought",
+			err, chainState, out.ProductID)
 	}
 	return fmt.Errorf("%w\n\nSTATE: %s, but the product's metadata did not reach the backend, so "+
 		"it is payable and NOT discoverable. Call add_product again with the same product_id: the "+

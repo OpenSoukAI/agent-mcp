@@ -57,6 +57,7 @@ func merchantIDForREST(id *big.Int) (int64, error) {
 // backendError is the shape every backend error response uses.
 type backendError struct {
 	Error string `json:"error"`
+	Code  string `json:"code"`
 }
 
 // callAuthedRaw signs and sends one request and returns the 200 response body.
@@ -159,6 +160,7 @@ type restStatusError struct {
 	Detail string // the backend's own message where it gave one
 	Advice string
 	Body   []byte // the raw response, for a tool that reads fields beyond "error"
+	Code   string // the backend's machine-readable code, when it sent one
 }
 
 func (e *restStatusError) Error() string {
@@ -180,6 +182,9 @@ func restStatus(err error) int {
 // restError builds the caller-facing error for a non-2xx. The backend's own message is
 // always included — it is more specific than anything derivable from the status — and the
 // per-status advice explains what to do about it.
+// codeListedPage is the backend's code for a product URL on a listed page's domain.
+const codeListedPage = "listed_page"
+
 func restError(tool string, status int, raw []byte, advice map[int]string) error {
 	var be backendError
 	_ = json.Unmarshal(raw, &be)
@@ -196,11 +201,15 @@ func restError(tool string, status int, raw []byte, advice map[int]string) error
 	if !ok {
 		msg = genericRESTAdvice[status]
 	}
+	// A refusal the caller cannot fix by retrying or activating: the domain belongs to a listed page.
+	if be.Code == codeListedPage {
+		msg = "do not retry: OpenSouk lists this domain as another merchant's page (page_merchant_id in the response). Claim that page, then add or switch products under its merchant id"
+	}
 	// The product write's other 409: one active product per endpoint path.
 	if status == http.StatusConflict && strings.Contains(detail, "is already used by product") {
 		msg = "another of this merchant's products uses that path; call again with an endpoint_url with a path no other product uses"
 	}
-	return &restStatusError{Tool: tool, Status: status, Detail: detail, Advice: msg, Body: raw}
+	return &restStatusError{Tool: tool, Status: status, Detail: detail, Advice: msg, Body: raw, Code: be.Code}
 }
 
 // genericRESTAdvice covers the statuses that mean the same thing on every authenticated

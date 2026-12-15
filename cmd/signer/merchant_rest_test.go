@@ -549,3 +549,19 @@ func TestRestError_DuplicatePath409GetsPathAdvice(t *testing.T) {
 		t.Fatalf("missing-merchant 409 lost its advice: %s", other.Error())
 	}
 }
+
+// a product URL on a listed page's domain is refused for good: neither activating the merchant
+// nor repeating the call changes it.
+func TestRestError_ListedPageGetsClaimAdvice(t *testing.T) {
+	raw := []byte(`{"error":"shop.example is listed on OpenSouk as merchant 7. Claim that page","code":"listed_page","page_merchant_id":7}`)
+	err := restError("add_product", http.StatusConflict, raw, map[int]string{
+		http.StatusConflict: "this merchant has no backend record — call activate_merchant first, then add_product again",
+	})
+	msg := err.Error()
+	if strings.Contains(msg, "activate_merchant") {
+		t.Fatalf("listed page told to activate the merchant: %s", msg)
+	}
+	if !strings.Contains(msg, "do not retry") || !strings.Contains(msg, "Claim that page") {
+		t.Fatalf("want the backend detail and claim advice, got: %s", msg)
+	}
+}
