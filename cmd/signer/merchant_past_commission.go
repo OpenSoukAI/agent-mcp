@@ -223,8 +223,6 @@ func withPastDetails(err error) error {
 	if len(extra.Missing) > 0 {
 		parts = append(parts, "missing: "+strings.Join(extra.Missing, ", "))
 		parts = append(parts, "needed_usdc: "+extra.NeededUSDC)
-		// The backend's text says "confirm again", which would skip the new preview.
-		se.Detail = strings.Replace(se.Detail, ", then confirm again", "", 1)
 		se.Advice = pastNothingPaid + "run setup_rewards_wallet and complete every missing step, then preview again, " +
 			"show the user the new preview, and confirm only if they agree to it"
 	}
