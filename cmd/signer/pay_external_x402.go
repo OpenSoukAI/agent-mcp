@@ -133,8 +133,9 @@ func parseX402Challenge(hdr http.Header, body []byte) ([]x402Offer, error) {
 		if pr.X402Version != 2 {
 			return nil, fmt.Errorf("merchant's PAYMENT-REQUIRED header has x402Version %d, want 2", pr.X402Version)
 		}
+		declared := declaredV2(pr.Extensions)
 		for _, a := range pr.Accepts {
-			offers = append(offers, x402Offer{version: 2, req: a, resource: pr.Resource, declared: declaredV2(pr.Extensions)})
+			offers = append(offers, x402Offer{version: 2, req: a, resource: pr.Resource, declared: declared})
 		}
 	} else {
 		var v struct {
@@ -160,8 +161,9 @@ func parseX402Challenge(hdr http.Header, body []byte) ([]x402Offer, error) {
 			if err := json.Unmarshal(body, &pr); err != nil {
 				return nil, errors.New("merchant's x402 v2 body is not readable")
 			}
+			declared := declaredV2(pr.Extensions)
 			for _, a := range pr.Accepts {
-				offers = append(offers, x402Offer{version: 2, req: a, resource: pr.Resource, declared: declaredV2(pr.Extensions)})
+				offers = append(offers, x402Offer{version: 2, req: a, resource: pr.Resource, declared: declared})
 			}
 		default:
 			return nil, fmt.Errorf("merchant's 402 has unsupported x402Version %d", v.X402Version)
