@@ -425,10 +425,10 @@ func TestLive_SetupRewardsWallet(t *testing.T) {
 		}
 		return n
 	}
-	refused := func(from, wallet common.Address, amount string, parts ...string) {
+	refused := func(merchantID string, from, wallet common.Address, amount string, parts ...string) {
 		t.Helper()
 		before := nonce(from)
-		in := setupRewardsWalletInput{MerchantID: e.merchantID, ApproveUSDC: amount}
+		in := setupRewardsWalletInput{MerchantID: merchantID, ApproveUSDC: amount}
 		if wallet != (common.Address{}) {
 			in.Wallet = wallet.Hex()
 		}
@@ -447,7 +447,10 @@ func TestLive_SetupRewardsWallet(t *testing.T) {
 		t.Logf("refused: %v", err)
 	}
 
-	refused(owner, common.Address{}, "1234567", "wallet was omitted", "call again with wallet "+owner.Hex())
+	listRewardsMerchants(t, "999999")
+	refused(e.merchantID, owner, owner, "1234567", "merchant "+e.merchantID+" is not in REWARDS_MERCHANT_IDS", owner.Hex())
+	listRewardsMerchants(t, e.merchantID)
+	refused(e.merchantID, owner, common.Address{}, "1234567", "wallet was omitted", "call again with wallet "+owner.Hex())
 	checkAllowance(owner, "0")
 	run(owner, "1234567", "sent sent sent")
 	check(owner, "1234567")
@@ -470,13 +473,49 @@ func TestLive_SetupRewardsWallet(t *testing.T) {
 	run(other, "7654321", "sent waiting waiting")
 	check(owner, "1234567")
 
-	// To the other key, this is a foreign merchant that proposed its wallet.
-	useFallbackSigner(t, otherKey)
-	refused(other, other, "7654321", "would pay that merchant's reviewers", owner.Hex())
-	refused(other, common.Address{}, "7654321", "would pay that merchant's reviewers")
+	// A merchant identity that its owner pushes to this signer's wallet.
+	pushABI := mustParseABI(`[{"type":"function","name":"register","stateMutability":"nonpayable","inputs":[],"outputs":[{"name":"","type":"uint256"}]},
+		{"type":"function","name":"transferFrom","stateMutability":"nonpayable","inputs":[{"name":"from","type":"address"},{"name":"to","type":"address"},{"name":"tokenId","type":"uint256"}],"outputs":[]}]`)
+	identity, err := resolveAddress(t.Context(), chainID, keyAgentRegistry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	push := func(method string, args ...any) common.Hash {
+		t.Helper()
+		auth := transactOpts(t.Context(), ownerKey, big.NewInt(chainID))
+		hash, err := (merchantWrite{tool: "push", abi: pushABI, method: method}).transact(t.Context(), client, identity, auth, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return common.HexToHash(hash)
+	}
+	receipt, err := client.TransactionReceipt(t.Context(), push("register"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pushed *big.Int
+	for _, l := range receipt.Logs {
+		if l.Topics[0] == crypto.Keccak256Hash([]byte("Transfer(address,address,uint256)")) {
+			pushed = l.Topics[3].Big()
+		}
+	}
+	push("transferFrom", owner, other, pushed)
+	if got := read(identity, identityRegistryABI, "ownerOf", pushed); got != other {
+		t.Fatalf("merchant %s belongs to %s, want %s", pushed, got, other)
+	}
+	useKeystore(t, &keystore{keys: map[string]Signer{pushed.String(): otherKey}, fallback: otherKey})
+	notListed := "merchant " + pushed.String() + " is not in REWARDS_MERCHANT_IDS; nothing was sent"
+	refused(pushed.String(), other, other, "7654321", notListed, other.Hex())
+	refused(pushed.String(), other, common.Address{}, "7654321", notListed)
+	checkAllowance(other, "0")
+
+	// The proposal for this wallet, by a merchant that is not listed.
+	listRewardsMerchants(t, pushed.String())
+	refused(e.merchantID, other, other, "7654321", "merchant "+e.merchantID+" is not in REWARDS_MERCHANT_IDS", owner.Hex())
 	check(owner, "1234567")
 	checkAllowance(other, "0")
 
+	listRewardsMerchants(t, e.merchantID)
 	e.use(t, e.otherKeyHex)
 	run(other, "7654321", "done sent sent")
 	check(other, "7654321")

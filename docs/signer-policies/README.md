@@ -15,7 +15,8 @@ Version 1 (`*.v1.json`) lacks `AgentWalletSet`, so a wallet on it cannot be boun
 Version 3 is needed only by a Privy wallet that uses `setup_rewards_wallet`; every other wallet can
 stay on v2 (on Turnkey and CDP, v3 differs only in the version text). Its new `approve` rule allows
 any amount of USDC, but only to the MerchantRewardsPayout contract. `MAX_PAYMENT_PER_TX` and
-`MERCHANT_ALLOWLIST` limit purchases, not this approval.
+`MERCHANT_ALLOWLIST` limit purchases, not this approval; `REWARDS_MERCHANT_IDS` names the merchants
+it may be for.
 
 All three allow exactly:
 
@@ -73,7 +74,9 @@ CHAIN_ID=84532 BASE_RPC_URL=… opensouk-signer policy --provider cdp \
 
 `--max-payment` defaults to `MAX_PAYMENT_PER_TX`. One of them is required. `--agent-id` takes a
 comma-separated list. So does `--rewards-merchant-id`, which only Privy uses: add it when this wallet
-runs `setup_rewards_wallet`.
+runs `setup_rewards_wallet`. On Privy the signer needs both: the merchant id in this policy, and in
+the signer's own `REWARDS_MERCHANT_IDS` (comma-separated, no wildcard), which the tool checks on every
+backend.
 
 ## Apply it
 
@@ -87,6 +90,18 @@ signer's authorization key must be an **additional signer** with this policy, no
 owner can replace the policy. `opensouk-signer privy-setup` creates the policy, the wallet and the
 signer entry from your owner key in one go. The signer refuses to start against a wallet with no
 owner.
+
+To move an existing Privy wallet from v2 to v3, or to add a merchant id later:
+
+1. Generate the policy with `--rewards-merchant-id` and the same other flags as before.
+2. Replace the rules of the policy object the wallet already uses (the `policy` id that
+   `privy-setup` printed), in the Privy Dashboard or with `PATCH /v1/policies/<policy id>`. Send only
+   `name` and `rules`: `jq '{name, rules}' privy-policy.json`. The policy's owner must sign the change
+   ([Privy: update a policy](https://docs.privy.io/controls/policies/update-a-policy)). The policy id
+   stays the same, so the wallet itself needs no change.
+3. Add the merchant id to `REWARDS_MERCHANT_IDS` and restart the signer.
+
+Do not run `privy-setup` for this: it creates a new wallet.
 
 **CDP.** In the CDP portal, go to the Server Wallet, open Policies, and create a new policy with
 scope `account`, pasting in the generated JSON unchanged. Assign it to the account. Keep the

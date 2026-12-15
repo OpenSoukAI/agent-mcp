@@ -1326,7 +1326,7 @@
         }
       ],
       "method": "eth_signTransaction",
-      "name": "allow MERCHANT_REWARDS_PAYOUT.proposeRewardsWallet for merchant <REWARDS_MERCHANT_ID>"
+      "name": "allow proposeRewardsWallet for <REWARDS_MERCHANT_ID>"
     },
     {
       "action": "ALLOW",
@@ -1391,7 +1391,7 @@
         }
       ],
       "method": "eth_signTransaction",
-      "name": "allow MERCHANT_REWARDS_PAYOUT.acceptRewardsWallet for merchant <REWARDS_MERCHANT_ID>"
+      "name": "allow acceptRewardsWallet for <REWARDS_MERCHANT_ID>"
     },
     {
       "action": "ALLOW",

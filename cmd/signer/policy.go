@@ -295,7 +295,7 @@ func privyPolicyDoc(in policyInputs) map[string]any {
 	if payout, ok := in.Addrs[keyRewardsPayout]; ok && len(in.RewardsMerchantIDs) > 0 {
 		for _, id := range in.RewardsMerchantIDs {
 			for _, m := range rewardsPayoutMethods {
-				allowTx(string(keyRewardsPayout)+"."+m+" for merchant "+id, payout, &rewardsPayoutABI, m, calldataCond(&rewardsPayoutABI, m, m+".merchantId", id))
+				allowTx(m+" for "+id, payout, &rewardsPayoutABI, m, calldataCond(&rewardsPayoutABI, m, m+".merchantId", id))
 			}
 		}
 		allowTx("USDC.approve to "+string(keyRewardsPayout), in.USDC, &usdcABI, "approve", calldataCond(&usdcABI, "approve", "approve.spender", payout))

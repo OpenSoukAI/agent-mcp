@@ -1707,12 +1707,12 @@ func main() {
 			"and the platform fee. Call it first without wallet: nothing is sent, and the message names this " +
 			"signer's own wallet. Show the user the wallet and the amount, and call it with wallet only if they " +
 			"agree. Use needed_usdc from pay_past_commission's preview as approve_usdc (USDC base units, " +
-			"1000000 = 1 USDC). Pass merchant_id (the claimed listing's merchant id, also when you linked your own identity to it). wallet can be " +
-			"another address, also to replace a wallet that is already bound or proposed: which one is the user's " +
-			"choice. One call does every step this signer's key can do; a step that another wallet must do has " +
-			"status waiting, and next_step says how. If this signer does not own merchant_id, it accepts and " +
-			"approves only with a key that its operator listed for that merchant id. Safe to call repeatedly: a " +
-			"step already done is skipped, and an approval that is already enough is left as it is; " +
+			"1000000 = 1 USDC). Pass merchant_id (the claimed listing's merchant id, also when you linked your own " +
+			"identity to it). wallet can be another address, also to replace a wallet that is already bound or " +
+			"proposed: which one is the user's choice. One call does every step this signer's key can do; a step that another wallet must do has " +
+			"status waiting, and next_step says how. It sends a transaction only for a merchant that this " +
+			"signer's operator listed in REWARDS_MERCHANT_IDS. Safe to call repeatedly: a step already done is " +
+			"skipped, and an approval that is already enough is left as it is; " +
 			"allowance_usdc says what the payout contract may now take. Not available with SIGNER_BACKEND turnkey " +
 			"or cdp; a Privy wallet needs signer policy v3 made with --rewards-merchant-id. The result carries " +
 			"next_step.",

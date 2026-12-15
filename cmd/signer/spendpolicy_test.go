@@ -107,3 +107,32 @@ func TestSpendPolicy_MerchantIdsNormalised(t *testing.T) {
 		t.Fatalf("allowlist entry 007 must match merchant 7: %v", err)
 	}
 }
+
+func TestSpendPolicyFromEnv_RewardsMerchants(t *testing.T) {
+	t.Setenv("MAX_PAYMENT_PER_TX", "")
+	t.Setenv("MERCHANT_ALLOWLIST", "")
+	for v, want := range map[string][]string{"": nil, "  ": nil, "7": {"7"}, " 007, 12 ,0": {"7", "12", "0"}} {
+		t.Setenv("REWARDS_MERCHANT_IDS", v)
+		p, err := spendPolicyFromEnv()
+		if err != nil {
+			t.Fatalf("%q: %v", v, err)
+		}
+		if len(p.rewardsMerchants) != len(want) {
+			t.Errorf("%q: got %v, want %v", v, p.rewardsMerchants, want)
+		}
+		for _, id := range want {
+			if !p.rewardsMerchants[id] {
+				t.Errorf("%q: merchant %s is missing", v, id)
+			}
+		}
+		if len(p.merchants) != 0 {
+			t.Errorf("%q changed MERCHANT_ALLOWLIST: %v", v, p.merchants)
+		}
+	}
+	for _, v := range []string{"x", "*", "7,", ",", "7,,8", "7;8", "-1", "0x7", "7.0", "${REWARDS_MERCHANT_IDS}"} {
+		t.Setenv("REWARDS_MERCHANT_IDS", v)
+		if _, err := spendPolicyFromEnv(); err == nil || !strings.Contains(err.Error(), "REWARDS_MERCHANT_IDS") {
+			t.Errorf("%q: err = %v, want a refusal that names REWARDS_MERCHANT_IDS", v, err)
+		}
+	}
+}

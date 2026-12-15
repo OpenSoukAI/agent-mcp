@@ -73,7 +73,21 @@ func newRewardsChain(t *testing.T) *rewardsChain {
 	t.Setenv("PROTOCOL_ADDRESS_REGISTRY", rwPAR.Hex())
 	resetAddressCache()
 	t.Cleanup(resetAddressCache)
+	listRewardsMerchants(t, "4")
 	return c
+}
+
+// listRewardsMerchants sets REWARDS_MERCHANT_IDS and loads it as a restart of the signer does.
+func listRewardsMerchants(t *testing.T, ids string) {
+	t.Helper()
+	t.Setenv("REWARDS_MERCHANT_IDS", ids)
+	p, err := spendPolicyFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := signerSpendPolicy
+	signerSpendPolicy = p
+	t.Cleanup(func() { signerSpendPolicy = prev })
 }
 
 func (c *rewardsChain) bind(id string, w common.Address) { c.bound[id], c.merchantOf[w] = w, id }
@@ -357,9 +371,9 @@ func TestSetupRewardsWallet_States(t *testing.T) {
 	_, third := rewardsKey(t, 4)
 
 	propose, accept, approve := "proposeRewardsWallet", "acceptRewardsWallet", "approve"
-	mustRun := "the rewards wallet " + wallet.Hex() + " must run setup_rewards_wallet with merchant_id 4, wallet " + wallet.Hex() +
-		" and approve_usdc " + rwN + ", and the operator of its signer must first list merchant 4 in AGENT_KEYS or AGENT_WALLETS, because a fallback key is refused;" +
-		" a wallet without this tool calls "
+	mustRun := "the rewards wallet " + wallet.Hex() + " needs its own signer: a second signer process with that wallet's key, because one process uses one key per merchant id. " +
+		"Its operator must set REWARDS_MERCHANT_IDS there to include 4. Then it must run setup_rewards_wallet with merchant_id 4, wallet " + wallet.Hex() +
+		" and approve_usdc " + rwN + "; a wallet without this tool calls "
 	callAccept := "acceptRewardsWallet(4) on " + rwPayout.Hex()
 	callApprove := "approve(" + rwPayout.Hex() + ", " + rwN + ") on USDC " + rwUSDC.Hex()
 	send := func(missing string, to common.Address) string {
@@ -371,13 +385,15 @@ func TestSetupRewardsWallet_States(t *testing.T) {
 		return []string{"wallet was omitted, so nothing was sent: this signer's own wallet is " + w.Hex() + " and the owner of merchant 4 is " + owner.Hex() +
 			". Show the user this wallet and approve_usdc " + rwN + "; only if they agree, call again with wallet " + w.Hex()}
 	}
-	foreign := []string{"nothing was sent", wallet.Hex(), "the owner is " + owner.Hex(), "would pay that merchant's reviewers",
-		"the operator of this signer, not the agent, must list merchant 4 in AGENT_KEYS or AGENT_WALLETS"}
+	stillOpen := "; the proposal for " + third.Hex() + " is open: that wallet can still accept it and replace this one, until the owner " + owner.Hex() + " replaces or clears it"
+	notListed := []string{"merchant 4 is not in REWARDS_MERCHANT_IDS; nothing was sent. The operator of this signer, not the agent, must add it and restart the signer, " +
+		"and only for a merchant whose reviewers this wallet should pay. Its owner on-chain is " + owner.Hex()}
 
 	cases := []struct {
 		name     string
 		key      Signer
 		fallback bool // the key is configured only as the fallback
+		unlisted bool // REWARDS_MERCHANT_IDS names only merchant 7
 		wallet   string
 		setup    func(c *rewardsChain)
 		sent     []string
@@ -479,25 +495,55 @@ func TestSetupRewardsWallet_States(t *testing.T) {
 		{name: "pending wallet's own key", key: walletKey, wallet: wallet.Hex(),
 			setup: func(c *rewardsChain) { c.propose("4", wallet); c.bind("4", third) },
 			sent:  []string{accept, approve}, statuses: "done sent sent", next: send(rwN, wallet) + ownerRuns},
-		{name: "foreign merchant proposed the fallback key's wallet", key: walletKey, fallback: true, wallet: wallet.Hex(),
-			setup: func(c *rewardsChain) { c.propose("4", wallet) }, refusal: foreign},
-		{name: "foreign merchant proposed the fallback key's wallet, wallet omitted", key: walletKey, fallback: true,
-			setup: func(c *rewardsChain) { c.propose("4", wallet) }, refusal: foreign},
-		{name: "foreign merchant with another wallet bound proposed the fallback key's wallet, wallet omitted", key: walletKey, fallback: true,
-			setup: func(c *rewardsChain) { c.bind("4", third); c.propose("4", wallet) }, refusal: foreign},
-		{name: "foreign merchant with another wallet pending, wallet omitted", key: walletKey, fallback: true,
-			setup: func(c *rewardsChain) { c.propose("4", third) }, refusal: foreign},
-		{name: "foreign merchant, fallback key's wallet bound but not approved", key: walletKey, fallback: true, wallet: wallet.Hex(),
-			setup: func(c *rewardsChain) { c.bind("4", wallet) }, refusal: foreign},
-		{name: "foreign merchant, fallback key's wallet approved but not bound", key: walletKey, fallback: true, wallet: wallet.Hex(),
-			setup: func(c *rewardsChain) { c.propose("4", wallet); c.allowance[wallet] = big.NewInt(5000000) }, refusal: foreign},
-		{name: "foreign merchant, fallback key's wallet not proposed", key: walletKey, fallback: true, refusal: foreign},
-		{name: "wallet's fallback key, nothing left to send", key: walletKey, fallback: true, wallet: wallet.Hex(),
+		{name: "pending wallet's key is the fallback", key: walletKey, fallback: true, wallet: wallet.Hex(),
+			setup: func(c *rewardsChain) { c.propose("4", wallet) },
+			sent:  []string{accept, approve}, statuses: "done sent sent", next: send(rwN, wallet) + ownerRuns},
+
+		{name: "not listed: the merchant was transferred to this wallet", key: ownerKey, unlisted: true, wallet: owner.Hex(), refusal: notListed},
+		{name: "not listed: the merchant was transferred to the fallback key's wallet", key: ownerKey, fallback: true, unlisted: true, wallet: owner.Hex(), refusal: notListed},
+		{name: "not listed: owner, wallet omitted", key: ownerKey, unlisted: true, refusal: notListed},
+		{name: "not listed: owner, wallet omitted, another wallet bound", key: ownerKey, unlisted: true,
+			setup: func(c *rewardsChain) { c.bind("4", third) }, refusal: notListed},
+		{name: "not listed: owner, only the approval missing", key: ownerKey, unlisted: true, wallet: owner.Hex(),
+			setup: func(c *rewardsChain) { c.bind("4", owner) }, refusal: notListed},
+		{name: "not listed: owner names another wallet", key: ownerKey, unlisted: true, wallet: wallet.Hex(), refusal: notListed},
+		{name: "not listed: proposed wallet's key", key: walletKey, unlisted: true, wallet: wallet.Hex(),
+			setup: func(c *rewardsChain) { c.propose("4", wallet) }, refusal: notListed},
+		{name: "not listed: proposed wallet's key, wallet omitted", key: walletKey, unlisted: true,
+			setup: func(c *rewardsChain) { c.propose("4", wallet) }, refusal: notListed},
+		{name: "not listed: proposed wallet's key is the fallback", key: walletKey, fallback: true, unlisted: true, wallet: wallet.Hex(),
+			setup: func(c *rewardsChain) { c.propose("4", wallet) }, refusal: notListed},
+		{name: "not listed: wallet bound but not approved", key: walletKey, unlisted: true, wallet: wallet.Hex(),
+			setup: func(c *rewardsChain) { c.bind("4", wallet) }, refusal: notListed},
+		{name: "not listed: wallet approved but not bound", key: walletKey, unlisted: true, wallet: wallet.Hex(),
+			setup: func(c *rewardsChain) { c.propose("4", wallet); c.allowance[wallet] = big.NewInt(5000000) }, refusal: notListed},
+		{name: "not listed: wallet not proposed", key: walletKey, unlisted: true, refusal: notListed},
+		{name: "not listed: owner, nothing left to send", key: ownerKey, unlisted: true,
+			setup: func(c *rewardsChain) {
+				c.bind("4", owner)
+				c.allowance[owner], c.balance[owner] = big.NewInt(5000000), big.NewInt(5000000)
+			},
+			statuses: "done done done", next: rwReady},
+		{name: "not listed: owner, only the other wallet has steps left", key: ownerKey, unlisted: true, wallet: wallet.Hex(),
+			setup:    func(c *rewardsChain) { c.propose("4", wallet) },
+			statuses: "done waiting waiting", next: mustRun + callAccept + " and " + callApprove},
+		{name: "not listed: wallet's key, nothing left to send", key: walletKey, unlisted: true, wallet: wallet.Hex(),
 			setup: func(c *rewardsChain) {
 				c.bind("4", wallet)
 				c.allowance[wallet], c.balance[wallet] = big.NewInt(5000000), big.NewInt(5000000)
 			},
 			statuses: "done done done", next: "the rewards wallet is ready: " + ownerRuns + ", show the user the preview, and confirm only if they agree"},
+
+		{name: "named wallet bound, another wallet pending", key: ownerKey, wallet: owner.Hex(),
+			setup: func(c *rewardsChain) {
+				c.bind("4", owner)
+				c.propose("4", third)
+				c.allowance[owner], c.balance[owner] = big.NewInt(5000000), big.NewInt(5000000)
+			},
+			statuses: "done done done", next: rwReady + stillOpen},
+		{name: "named wallet bound but not approved, another wallet pending", key: ownerKey, wallet: wallet.Hex(),
+			setup:    func(c *rewardsChain) { c.bind("4", wallet); c.propose("4", third) },
+			statuses: "done done waiting", next: mustRun + callApprove + stillOpen},
 		{name: "wallet's key before the owner proposed", key: walletKey,
 			refusal: []string{"the owner of merchant 4", owner.Hex(), "must run this tool first with wallet " + wallet.Hex(), "nothing was sent"}},
 		{name: "wallet's key while another wallet is pending", key: walletKey, wallet: wallet.Hex(),
@@ -520,6 +566,9 @@ func TestSetupRewardsWallet_States(t *testing.T) {
 			if useSigner(t, tc.key); tc.fallback {
 				useFallbackSigner(t, tc.key)
 			}
+			if tc.unlisted {
+				listRewardsMerchants(t, "7")
+			}
 
 			_, out, err := handleSetupRewardsWallet(t.Context(), nil, setupRewardsWalletInput{MerchantID: "4", ApproveUSDC: rwN, Wallet: tc.wallet})
 			if got := c.methods(); !slices.Equal(got, tc.sent) {
@@ -534,8 +583,8 @@ func TestSetupRewardsWallet_States(t *testing.T) {
 						t.Errorf("refusal %q misses %q", err, part)
 					}
 				}
-				if tc.fallback && strings.Contains(err.Error(), "call again") {
-					t.Errorf("refusal %q tells the agent to go on", err)
+				if tc.unlisted && err.Error() != tc.refusal[0] {
+					t.Errorf("refusal\n got %q\nwant %q", err, tc.refusal[0])
 				}
 				return
 			}
@@ -569,10 +618,26 @@ func TestSetupRewardsWallet_States(t *testing.T) {
 			if out.Wallet != want.Hex() || out.BalanceUSDC != bigOrZero(c.balance[want]).String() {
 				t.Errorf("wallet %s with balance %s, want %s with %s", out.Wallet, out.BalanceUSDC, want, bigOrZero(c.balance[want]))
 			}
+			if out.PayoutContract != rwPayout.Hex() {
+				t.Errorf("payout_contract %q, want %s", out.PayoutContract, rwPayout)
+			}
 			if got := bigOrZero(c.allowance[want]).String(); out.AllowanceUSDC != got {
 				t.Errorf("allowance_usdc %s, on-chain it is %s", out.AllowanceUSDC, got)
 			}
 		})
+	}
+}
+
+// With REWARDS_MERCHANT_IDS unset, no merchant is allowed.
+func TestSetupRewardsWallet_NoListSendsNothing(t *testing.T) {
+	c := newRewardsChain(t)
+	key, owner := rewardsKey(t, 1)
+	c.owner["4"] = owner
+	useSigner(t, key)
+	listRewardsMerchants(t, "")
+	_, _, err := handleSetupRewardsWallet(t.Context(), nil, setupRewardsWalletInput{MerchantID: "4", ApproveUSDC: rwN, Wallet: owner.Hex()})
+	if err == nil || !strings.Contains(err.Error(), "merchant 4 is not in REWARDS_MERCHANT_IDS; nothing was sent") || len(c.methods()) != 0 {
+		t.Fatalf("err = %v, sent %v", err, c.methods())
 	}
 }
 

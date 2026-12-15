@@ -1028,3 +1028,25 @@ func TestPolicyV3ChangesOnlyTheVersionOnTurnkeyAndCDP(t *testing.T) {
 		}
 	}
 }
+
+// Privy rejects a policy with a rule name above 50 characters.
+func TestPrivyPolicyRuleNamesFit(t *testing.T) {
+	in := templatePolicyInputs()
+	longest := "9223372036854775807"
+	in.AgentIDs, in.RewardsMerchantIDs = []string{longest}, []string{longest}
+	raw, err := renderPolicy("privy", in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Rules []struct{ Name string }
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Rules) == 0 {
+		t.Fatalf("%d rules, %v", len(doc.Rules), err)
+	}
+	for _, r := range doc.Rules {
+		if len(r.Name) > 50 {
+			t.Errorf("%d characters: %s", len(r.Name), r.Name)
+		}
+	}
+}
