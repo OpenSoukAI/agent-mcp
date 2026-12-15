@@ -62,10 +62,12 @@ type backendError struct {
 
 // backendMessage is the backend's own error text, or "" for a body the backend did not write: an
 // unknown route or a proxy.
-func backendMessage(raw []byte) string {
+func backendMessage(raw []byte) string { return parseBackendError(raw).Error }
+
+func parseBackendError(raw []byte) backendError {
 	var be backendError
 	_ = json.Unmarshal(raw, &be)
-	return be.Error
+	return be
 }
 
 // maybeSentError marks a failure after which the backend may have the request, for a caller that
@@ -194,14 +196,15 @@ func restStatus(err error) int {
 	return 0
 }
 
-// restError builds the caller-facing error for a non-2xx. The backend's own message is
-// always included — it is more specific than anything derivable from the status — and the
-// per-status advice explains what to do about it.
 // codeListedPage is the backend's code for a product URL on a listed page's domain.
 const codeListedPage = "listed_page"
 
+// restError builds the caller-facing error for a non-2xx. The backend's own message is
+// always included — it is more specific than anything derivable from the status — and the
+// per-status advice explains what to do about it.
 func restError(tool string, status int, raw []byte, advice map[int]string) error {
-	detail := backendMessage(raw)
+	be := parseBackendError(raw)
+	detail := be.Error
 	if detail == "" {
 		detail = truncate(strings.TrimSpace(string(raw)), 200)
 	}
