@@ -15,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
@@ -324,6 +326,120 @@ func TestLive_UnauthorisedIsFriendly(t *testing.T) {
 	if !strings.Contains(err.Error(), "COMMISSION_MANAGER") {
 		t.Errorf("Unauthorised did not decode to its advice: %v", err)
 	}
+}
+
+// TestLive_SetupRewardsWallet also needs MERCHANT_LIVE_PAR: a ProtocolAddressRegistry that holds
+// AGENT_REGISTRY and MERCHANT_REWARDS_PAYOUT. It replaces the merchant's rewards wallet.
+func TestLive_SetupRewardsWallet(t *testing.T) {
+	e := liveMerchantEnv(t)
+	par := os.Getenv("MERCHANT_LIVE_PAR")
+	if par == "" {
+		t.Fatal("MERCHANT_LIVE_RPC is set but MERCHANT_LIVE_PAR is empty")
+	}
+	t.Setenv("PROTOCOL_ADDRESS_REGISTRY", par)
+	t.Setenv("AGENT_REGISTRY_ADDRESS", "")
+	t.Setenv("MERCHANT_REWARDS_PAYOUT_ADDRESS", "")
+	resetAddressCache()
+	t.Cleanup(resetAddressCache)
+
+	e.use(t, e.ownerKeyHex)
+	id := mustMerchantID(t, e.merchantID)
+	ownerKey, err := signerKeys.KeyFor(e.merchantID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, chainID, err := dialChain(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	payout, err := resolveAddress(t.Context(), chainID, keyRewardsPayout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(to common.Address, a abi.ABI, method string, args ...any) any {
+		t.Helper()
+		var out []any
+		if err := bind.NewBoundContract(to, a, client, client, client).Call(nil, &out, method, args...); err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		return out[0]
+	}
+	usdc := read(payout, rewardsPayoutABI, "usdc").(common.Address)
+	run := func(wallet common.Address, amount, want string) setupRewardsWalletOutput {
+		t.Helper()
+		in := setupRewardsWalletInput{MerchantID: e.merchantID, ApproveUSDC: amount}
+		if wallet != (common.Address{}) {
+			in.Wallet = wallet.Hex()
+		}
+		_, out, err := handleSetupRewardsWallet(t.Context(), nil, in)
+		if err != nil {
+			t.Fatalf("setup_rewards_wallet: %v", err)
+		}
+		var got []string
+		for _, s := range out.Steps {
+			got = append(got, s.Status)
+		}
+		if strings.Join(got, " ") != want {
+			t.Fatalf("steps %+v, want %s", out.Steps, want)
+		}
+		t.Logf("%+v", out)
+		return out
+	}
+	check := func(wallet common.Address, allowance string) {
+		t.Helper()
+		if got := read(payout, rewardsPayoutABI, "rewardsWalletOf", id); got != wallet {
+			t.Fatalf("rewardsWalletOf = %s, want %s", got, wallet)
+		}
+		if got := read(usdc, usdcABI, "allowance", wallet, payout).(*big.Int).String(); got != allowance {
+			t.Fatalf("allowance(%s) = %s, want exactly %s", wallet, got, allowance)
+		}
+	}
+	// An earlier run leaves a wallet bound and allowances set.
+	resetAllowance := func(s Signer) {
+		t.Helper()
+		auth := transactOpts(t.Context(), s, big.NewInt(chainID))
+		if _, err := (merchantWrite{tool: "reset", abi: usdcABI, method: "approve"}).transact(t.Context(), client, usdc, auth, payout, big.NewInt(0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resetAllowance(ownerKey)
+	if read(payout, rewardsPayoutABI, "rewardsWalletOf", id) != (common.Address{}) {
+		clearABI := mustParseABI(`[{"type":"function","name":"clearRewardsWallet","stateMutability":"nonpayable","inputs":[{"name":"merchantId","type":"uint256"}],"outputs":[]}]`)
+		auth := transactOpts(t.Context(), ownerKey, big.NewInt(chainID))
+		if _, err := (merchantWrite{tool: "reset", abi: clearABI, method: "clearRewardsWallet"}).transact(t.Context(), client, payout, auth, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	owner := ownerKey.Address()
+	run(common.Address{}, "1234567", "sent sent sent")
+	check(owner, "1234567")
+	nonce, err := client.NonceAt(t.Context(), owner, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(common.Address{}, "1234567", "done done done")
+	if after, err := client.NonceAt(t.Context(), owner, nil); err != nil || after != nonce {
+		t.Fatalf("the second run sent %d transactions (%v)", after-nonce, err)
+	}
+	check(owner, "1234567")
+
+	e.use(t, e.otherKeyHex)
+	otherKey, err := signerKeys.KeyFor(e.merchantID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resetAllowance(otherKey)
+	other := otherKey.Address()
+
+	e.use(t, e.ownerKeyHex)
+	run(other, "7654321", "sent waiting waiting")
+	check(owner, "1234567")
+
+	e.use(t, e.otherKeyHex)
+	run(other, "7654321", "done sent sent")
+	check(other, "7654321")
 }
 
 // ── Live REST tests ─────────────────────────────────────────────────────────────

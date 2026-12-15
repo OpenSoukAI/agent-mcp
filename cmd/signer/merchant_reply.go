@@ -146,7 +146,7 @@ func handleReplyToReview(ctx context.Context, _ *sdkmcp.CallToolRequest, in repl
 		return nil, replyToReviewOutput{}, err
 	}
 	if _, ok := key.(*privySigner); ok {
-		return nil, replyToReviewOutput{}, fmt.Errorf("%s: the Privy policy (v2) does not allow signing a MerchantReply; nothing was sent. Reply from the dashboard", tool)
+		return nil, replyToReviewOutput{}, fmt.Errorf("%s: the Privy policy does not allow signing a MerchantReply; nothing was sent. Reply from the dashboard", tool)
 	}
 
 	msg := replyMessage{MerchantID: merchantID, InternalReviewID: reviewID, Text: in.Text,

@@ -276,7 +276,7 @@ key too, and each request goes to them as EIP-712 typed data or a whole transact
 policy engine can refuse anything outside
 [the OpenSouk policy](docs/signer-policies/README.md): the eight commitment types and
 `AgentWalletSet` in their own domains, `ReceiveWithAuthorization` to the SplitRouter up to a
-ceiling, and the ten contract functions the transaction tools call. The signer never asks any
+ceiling, and the contract functions the transaction tools call. The signer never asks any
 provider for a raw-hash signature, and the policy denies one: a raw hash can be any signature.
 
 You create the wallet under your own provider account; OpenSouk never holds a provider

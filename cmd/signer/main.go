@@ -1698,6 +1698,24 @@ func main() {
 	}, handlePayPastCommission)
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name: "setup_rewards_wallet",
+		Description: "Prepare the rewards wallet that pay_past_commission pays reviewers from: bind it to the " +
+			"merchant and approve the payout contract (MerchantRewardsPayout) to spend its USDC. It sends up to " +
+			"three transactions that cost gas: proposeRewardsWallet with the merchant owner's key, then " +
+			"acceptRewardsWallet and the USDC approve with the wallet's key. It moves no USDC itself, but the " +
+			"approval lets the payout contract take up to approve_usdc from the wallet to pay confirmed rewards. " +
+			"Show the user the wallet and the amount, and run it only if they agree. Use needed_usdc from " +
+			"pay_past_commission's preview as approve_usdc (USDC base units, 1000000 = 1 USDC). Pass merchant_id " +
+			"(the claimed listing's merchant id, also when you linked your own identity to it). Omit wallet to " +
+			"use this signer's own wallet. Pass wallet to use another one, or to replace a wallet that is already " +
+			"bound or pending: which one is the user's choice. One call does every step this signer's key can do; " +
+			"a step that another wallet must do has status waiting, and next_step says how. Safe to call " +
+			"repeatedly: a step already done is skipped, and an approval that is already enough is left as it is. " +
+			"Not available with SIGNER_BACKEND turnkey or cdp; a Privy wallet needs signer policy v3. The result " +
+			"carries next_step.",
+	}, handleSetupRewardsWallet)
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name: "get_bitrefill_order",
 		Description: "Fetch the code of a Bitrefill purchase that pay_for_product returned as pending (order_status " +
 			"\"pending\"). Pass the invoice_id from that result and the same agent_id: the paying wallet must be the " +

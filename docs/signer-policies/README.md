@@ -1,16 +1,20 @@
 # Signer policies (Turnkey, Privy, CDP)
 
 With `SIGNER_BACKEND=turnkey`, `privy` or `cdp`, the agent's key lives with the provider, and the
-provider's policy decides what it signs. These files are that policy, version 2:
+provider's policy decides what it signs. These files are that policy, version 3:
 
 | File | Provider | Applied as |
 |---|---|---|
-| `turnkey.v2.json` | Turnkey | one policy per entry in `policies` |
-| `privy.v2.json` | Privy | one policy, attached to the wallet |
-| `cdp.v2.json` | CDP | one account-scoped policy, assigned to the account |
+| `turnkey.v3.json` | Turnkey | one policy per entry in `policies` |
+| `privy.v3.json` | Privy | one policy, attached to the wallet |
+| `cdp.v3.json` | CDP | one account-scoped policy, assigned to the account |
 
 Version 1 (`*.v1.json`) lacks `AgentWalletSet`, so a wallet on it cannot be bound with
-`sign_agent_wallet_set`. Apply v2 in its place. CDP has no v1.
+`sign_agent_wallet_set`. Apply v3 in its place. CDP has no v1.
+
+Version 3 is needed only by a Privy wallet that uses `setup_rewards_wallet`; every other wallet can
+stay on v2 (on Turnkey and CDP, v3 differs only in the version text). Its new `approve` rule allows
+any amount of USDC, but only to the MerchantRewardsPayout contract.
 
 All three allow exactly:
 
@@ -24,6 +28,10 @@ All three allow exactly:
   payment ceiling;
 - transactions with no ETH value, each only to one function a signer tool calls on the
   ReviewRegistry, CommissionEscrow, MerchantRegistry or ProductRegistry (ten in all);
+- on Privy, three more transactions with no ETH value, for `setup_rewards_wallet`:
+  `proposeRewardsWallet` and `acceptRewardsWallet` on MerchantRewardsPayout, and `approve` on USDC
+  with that contract as the spender. On a chain whose registry has no MerchantRewardsPayout yet, the
+  command leaves these out and says so;
 - on Privy, `personal_sign` of binary messages, which the merchant REST tools authenticate with
   (a 32-byte hash). Text, such as a sign-in message for another site, is denied: Privy evaluates
   message conditions only on valid UTF-8, so a DENY on any text leaves binary messages. The
@@ -87,13 +95,13 @@ up.
 Regenerate the templates after any change to a commitment type, its domain or the contracts:
 
 ```bash
-go run ./cmd/signer policy --provider turnkey --template > docs/signer-policies/turnkey.v2.json
-go run ./cmd/signer policy --provider privy --template > docs/signer-policies/privy.v2.json
-go run ./cmd/signer policy --provider cdp --template > docs/signer-policies/cdp.v2.json
+go run ./cmd/signer policy --provider turnkey --template > docs/signer-policies/turnkey.v3.json
+go run ./cmd/signer policy --provider privy --template > docs/signer-policies/privy.v3.json
+go run ./cmd/signer policy --provider cdp --template > docs/signer-policies/cdp.v3.json
 ```
 
 `TestPolicyTemplatesAreGolden` fails until you do. A change that existing deployments must
-re-apply is a new version: add `*.v2.json` and keep v1 until no wallet uses it.
+re-apply is a new version: add its files and keep the older ones until no wallet uses them.
 
 ## CDP: what the policy cannot do, and what you must set up
 
@@ -128,7 +136,8 @@ Merchant REST tools are unavailable on CDP, same as Turnkey: `activate_merchant`
 `update_product`, `set_merchant_profile`, `get_merchant_stats`, `switch_listings_to_referral`, `pay_past_commission`. They
 authenticate with a personal signature over 32 raw bytes; CDP signs messages only as text, and raw
 bytes only through its sign-hash endpoint, which no policy can restrict. Run merchant tools with
-`SIGNER_BACKEND=privy`, `kms` or local.
+`SIGNER_BACKEND=privy`, `kms` or local. `setup_rewards_wallet` is unavailable on both too: it only
+prepares `pay_past_commission`.
 
 `reply_to_review` also signs an EIP-712 `MerchantReply`, which no policy here allows, so it runs
 only with `SIGNER_BACKEND=kms` or local.

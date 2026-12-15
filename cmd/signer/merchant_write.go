@@ -9,7 +9,9 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/ethclient"
 )
 
 // ── Merchant-side contract writes ───────────────────────────────────────────────
@@ -59,27 +61,39 @@ func (w merchantWrite) send(
 		return "", "", err
 	}
 
-	auth := transactOpts(ctx, keySigner, big.NewInt(chainIDInt))
+	txHash, err = w.transact(ctx, client, contractAddr, transactOpts(ctx, keySigner, big.NewInt(chainIDInt)), args...)
+	if err != nil {
+		return "", "", err
+	}
+	return txHash, keySigner.Address().Hex(), nil
+}
 
+// transact sends the write to contractAddr and returns the hash of the mined transaction.
+func (w merchantWrite) transact(
+	ctx context.Context,
+	client *ethclient.Client,
+	contractAddr common.Address,
+	auth *bind.TransactOpts,
+	args ...any,
+) (string, error) {
 	contract := bind.NewBoundContract(contractAddr, w.abi, client, client, client)
 
 	tx, err := contract.Transact(auth, w.method, args...)
 	if err != nil {
 		if msg, ok := w.reverts.lookupErr(err); ok {
-			return "", "", fmt.Errorf("%s would revert: %s", w.tool, msg)
+			return "", fmt.Errorf("%s would revert: %s", w.tool, msg)
 		}
-		return "", "", fmt.Errorf("%s tx: %w (%s)", w.tool, err, w.advice)
+		return "", fmt.Errorf("%s tx: %w (%s)", w.tool, err, w.advice)
 	}
 
 	receipt, err := bind.WaitMined(ctx, client, tx)
 	if err != nil {
-		return "", "", fmt.Errorf("wait mined: %w", err)
+		return "", fmt.Errorf("%s tx %s was sent, but it is not known if it was mined: %w", w.tool, tx.Hash().Hex(), err)
 	}
 	if receipt.Status != types.ReceiptStatusSuccessful {
-		return "", "", fmt.Errorf("%s tx reverted: %s (%s)", w.tool, tx.Hash().Hex(), w.advice)
+		return "", fmt.Errorf("%s tx reverted: %s (%s)", w.tool, tx.Hash().Hex(), w.advice)
 	}
-
-	return tx.Hash().Hex(), keySigner.Address().Hex(), nil
+	return tx.Hash().Hex(), nil
 }
 
 // parseMerchantID accepts the decimal ERC-8004 agentId that identifies the merchant.
