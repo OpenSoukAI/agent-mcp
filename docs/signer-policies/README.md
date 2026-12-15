@@ -1,16 +1,22 @@
 # Signer policies (Turnkey, Privy, CDP)
 
 With `SIGNER_BACKEND=turnkey`, `privy` or `cdp`, the agent's key lives with the provider, and the
-provider's policy decides what it signs. These files are that policy, version 2:
+provider's policy decides what it signs. These files are that policy, version 3:
 
 | File | Provider | Applied as |
 |---|---|---|
-| `turnkey.v2.json` | Turnkey | one policy per entry in `policies` |
-| `privy.v2.json` | Privy | one policy, attached to the wallet |
-| `cdp.v2.json` | CDP | one account-scoped policy, assigned to the account |
+| `turnkey.v3.json` | Turnkey | one policy per entry in `policies` |
+| `privy.v3.json` | Privy | one policy, attached to the wallet |
+| `cdp.v3.json` | CDP | one account-scoped policy, assigned to the account |
 
 Version 1 (`*.v1.json`) lacks `AgentWalletSet`, so a wallet on it cannot be bound with
-`sign_agent_wallet_set`. Apply v2 in its place. CDP has no v1.
+`sign_agent_wallet_set`. Apply v3 in its place. CDP has no v1.
+
+Version 3 is needed only by a Privy wallet that uses `setup_rewards_wallet`; every other wallet can
+stay on v2 (on Turnkey and CDP, v3 differs only in the version text). Its new `approve` rule allows
+any amount of USDC, but only to the MerchantRewardsPayout contract. `MAX_PAYMENT_PER_TX` and
+`MERCHANT_ALLOWLIST` limit purchases, not this approval; `REWARDS_MERCHANT_IDS` names the merchants
+it may be for.
 
 All three allow exactly:
 
@@ -24,6 +30,12 @@ All three allow exactly:
   payment ceiling;
 - transactions with no ETH value, each only to one function a signer tool calls on the
   ReviewRegistry, CommissionEscrow, MerchantRegistry or ProductRegistry (ten in all);
+- on Privy, transactions with no ETH value for `setup_rewards_wallet`: `proposeRewardsWallet` and
+  `acceptRewardsWallet` on MerchantRewardsPayout, only for the merchant ids given with
+  `--rewards-merchant-id`, and `approve` on USDC with that contract as the spender. Any merchant can
+  propose any wallet, and a merchant's rewards are paid from the wallet bound to it, so the policy
+  names the merchants this wallet may pay for. Without `--rewards-merchant-id`, or on a chain whose
+  registry has no MerchantRewardsPayout yet, the command leaves these rules out and says so;
 - on Privy, `personal_sign` of binary messages, which the merchant REST tools authenticate with
   (a 32-byte hash). Text, such as a sign-in message for another site, is denied: Privy evaluates
   message conditions only on valid UTF-8, so a DENY on any text leaves binary messages. The
@@ -61,7 +73,11 @@ CHAIN_ID=84532 BASE_RPC_URL=… opensouk-signer policy --provider cdp \
 ```
 
 `--max-payment` defaults to `MAX_PAYMENT_PER_TX`. One of them is required. `--agent-id` takes a
-comma-separated list.
+comma-separated list. So does `--rewards-merchant-id`, which only Privy uses: add it when this wallet
+runs `setup_rewards_wallet`. On Privy the signer needs both: the merchant id in this policy, and in
+the signer's own `REWARDS_MERCHANT_IDS` (comma-separated, no wildcard), which the tool checks on every
+backend. Removing an id there stops new steps only: a wallet already bound and approved keeps paying
+until its approval is set to 0, or the owner or the wallet itself unbinds it (`clearRewardsWallet`).
 
 ## Apply it
 
@@ -76,6 +92,18 @@ owner can replace the policy. `opensouk-signer privy-setup` creates the policy, 
 signer entry from your owner key in one go. The signer refuses to start against a wallet with no
 owner.
 
+To move an existing Privy wallet from v2 to v3, or to add a merchant id later:
+
+1. Generate the policy with `--rewards-merchant-id` and the same other flags as before.
+2. Replace the rules of the policy object the wallet already uses (the `policy` id that
+   `privy-setup` printed), in the Privy Dashboard or with `PATCH /v1/policies/<policy id>`. Send only
+   `name` and `rules`: `jq '{name, rules}' privy-policy.json`. The policy's owner must sign the change
+   ([Privy: update a policy](https://docs.privy.io/controls/policies/update-a-policy)). The policy id
+   stays the same, so the wallet itself needs no change.
+3. Add the merchant id to `REWARDS_MERCHANT_IDS` and restart the signer.
+
+Do not run `privy-setup` for this: it creates a new wallet.
+
 **CDP.** In the CDP portal, go to the Server Wallet, open Policies, and create a new policy with
 scope `account`, pasting in the generated JSON unchanged. Assign it to the account. Keep the
 project-level policy empty, or reject-only: a project-level policy's decision overrides the
@@ -87,13 +115,13 @@ up.
 Regenerate the templates after any change to a commitment type, its domain or the contracts:
 
 ```bash
-go run ./cmd/signer policy --provider turnkey --template > docs/signer-policies/turnkey.v2.json
-go run ./cmd/signer policy --provider privy --template > docs/signer-policies/privy.v2.json
-go run ./cmd/signer policy --provider cdp --template > docs/signer-policies/cdp.v2.json
+go run ./cmd/signer policy --provider turnkey --template > docs/signer-policies/turnkey.v3.json
+go run ./cmd/signer policy --provider privy --template > docs/signer-policies/privy.v3.json
+go run ./cmd/signer policy --provider cdp --template > docs/signer-policies/cdp.v3.json
 ```
 
 `TestPolicyTemplatesAreGolden` fails until you do. A change that existing deployments must
-re-apply is a new version: add `*.v2.json` and keep v1 until no wallet uses it.
+re-apply is a new version: add its files and keep the older ones until no wallet uses them.
 
 ## CDP: what the policy cannot do, and what you must set up
 
@@ -125,10 +153,11 @@ The policy cannot cover everything, so set up these yourself:
   user operations (`prepareUserOperation`, `sendUserOperation`) such a smart account would use.
 
 Merchant REST tools are unavailable on CDP, same as Turnkey: `activate_merchant`, `add_product`,
-`update_product`, `set_merchant_profile`, `get_merchant_stats`, `switch_listings_to_referral`. They
+`update_product`, `set_merchant_profile`, `get_merchant_stats`, `switch_listings_to_referral`, `pay_past_commission`. They
 authenticate with a personal signature over 32 raw bytes; CDP signs messages only as text, and raw
 bytes only through its sign-hash endpoint, which no policy can restrict. Run merchant tools with
-`SIGNER_BACKEND=privy`, `kms` or local.
+`SIGNER_BACKEND=privy`, `kms` or local. `setup_rewards_wallet` is unavailable on both too: it only
+prepares `pay_past_commission`.
 
 `reply_to_review` also signs an EIP-712 `MerchantReply`, which no policy here allows, so it runs
 only with `SIGNER_BACKEND=kms` or local.

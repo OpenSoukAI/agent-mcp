@@ -7,17 +7,19 @@ import (
 	"strings"
 )
 
-// spendPolicy is the owner's ceiling on pay_for_product, read from the environment at boot
-// so the model cannot talk its way past it.
+// spendPolicy is the owner's limits on pay_for_product and setup_rewards_wallet, read from the
+// environment at boot so the model cannot talk its way past them.
 type spendPolicy struct {
 	maxPerTx  *big.Int        // nil = no cap
 	merchants map[string]bool // empty = any merchant
+	// the only merchants setup_rewards_wallet may send a transaction for. Empty = none
+	rewardsMerchants map[string]bool
 }
 
 var signerSpendPolicy spendPolicy
 
-// spendPolicyFromEnv parses MAX_PAYMENT_PER_TX (USDC base units) and MERCHANT_ALLOWLIST
-// (comma-separated decimal merchant ids).
+// spendPolicyFromEnv parses MAX_PAYMENT_PER_TX (USDC base units), MERCHANT_ALLOWLIST and
+// REWARDS_MERCHANT_IDS (comma-separated decimal merchant ids).
 func spendPolicyFromEnv() (spendPolicy, error) {
 	var p spendPolicy
 	if v := strings.TrimSpace(os.Getenv("MAX_PAYMENT_PER_TX")); v != "" {
@@ -35,6 +37,16 @@ func spendPolicyFromEnv() (spendPolicy, error) {
 				return p, fmt.Errorf("MERCHANT_ALLOWLIST entry %q: want a decimal merchant id", raw)
 			}
 			p.merchants[n.String()] = true
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("REWARDS_MERCHANT_IDS")); v != "" {
+		p.rewardsMerchants = map[string]bool{}
+		for _, raw := range strings.Split(v, ",") {
+			n, ok := new(big.Int).SetString(strings.TrimSpace(raw), 10)
+			if !ok || n.Sign() < 0 {
+				return p, fmt.Errorf("REWARDS_MERCHANT_IDS entry %q: want a decimal merchant id", raw)
+			}
+			p.rewardsMerchants[n.String()] = true
 		}
 	}
 	return p, nil

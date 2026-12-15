@@ -60,6 +60,21 @@ type backendError struct {
 	Code  string `json:"code"`
 }
 
+// backendMessage is the backend's own error text, or "" for a body the backend did not write: an
+// unknown route or a proxy.
+func backendMessage(raw []byte) string {
+	var be backendError
+	_ = json.Unmarshal(raw, &be)
+	return be.Error
+}
+
+// maybeSentError marks a failure after which the backend may have the request, for a caller that
+// must not call it a failure. A restStatusError needs no mark.
+type maybeSentError struct{ err error }
+
+func (e *maybeSentError) Error() string { return e.err.Error() }
+func (e *maybeSentError) Unwrap() error { return e.err }
+
 // callAuthedRaw signs and sends one request and returns the 200 response body.
 //
 // tool and advice shape the failure text: advice[status] supplies the per-endpoint
@@ -89,13 +104,13 @@ func callAuthedRaw(
 	client := &http.Client{Timeout: restTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %s %s: %w", tool, method, path, err)
+		return nil, &maybeSentError{fmt.Errorf("%s: %s %s: %w", tool, method, path, err)}
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("%s: read response: %w", tool, err)
+		return nil, &maybeSentError{fmt.Errorf("%s: read response: %w", tool, err)}
 	}
 
 	// Any 2xx is success. The register endpoints answer 201, not 200, and a client that
@@ -144,8 +159,8 @@ func callAuthedInto(
 		return err
 	}
 	if err := json.Unmarshal(raw, dest); err != nil {
-		return fmt.Errorf("%s: cannot decode the backend's response: %w (body: %s)",
-			tool, err, truncate(string(raw), 200))
+		return &maybeSentError{fmt.Errorf("%s: cannot decode the backend's response: %w (body: %s)",
+			tool, err, truncate(string(raw), 200))}
 	}
 	return nil
 }
@@ -186,10 +201,7 @@ func restStatus(err error) int {
 const codeListedPage = "listed_page"
 
 func restError(tool string, status int, raw []byte, advice map[int]string) error {
-	var be backendError
-	_ = json.Unmarshal(raw, &be)
-
-	detail := be.Error
+	detail := backendMessage(raw)
 	if detail == "" {
 		detail = truncate(strings.TrimSpace(string(raw)), 200)
 	}

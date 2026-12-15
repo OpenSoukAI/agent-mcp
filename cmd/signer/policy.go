@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -27,8 +28,9 @@ import (
 var allSpecs = []domainSpec{specReview, specVote, specCashbackRate, specIntentAccess, specIntentMark, specIntentSkip, specTelegramLink, specCharge, specAgentWalletSet}
 
 // policyVersion names the generated policies. v2 added AgentWalletSet; a wallet set up with v1
-// keeps working without it, but cannot be bound with sign_agent_wallet_set.
-const policyVersion = "v2"
+// keeps working without it, but cannot be bound with sign_agent_wallet_set. v3 added
+// setup_rewards_wallet's transactions, on Privy only.
+const policyVersion = "v3"
 
 // txContracts are the contracts the transaction tools call, and txMethods the functions on each.
 // The policy allows a transaction only to one of these functions, with no ETH value: an agent
@@ -48,10 +50,14 @@ var txABIs = map[protocolKey]*abi.ABI{
 	keyMerchantRegistry: &merchantRegistryABI, keyProductRegistry: &productRegistryABI,
 }
 
-// abiFragment is method m of contract k as a one-entry JSON ABI, built from the tools' own ABI.
-// The ten transaction methods take only flat types.
-func abiFragment(k protocolKey, m string) []any {
-	method := txABIs[k].Methods[m]
+// rewardsPayoutMethods are what setup_rewards_wallet calls on the payout contract. They are not in
+// txMethods: the tool refuses on Turnkey and CDP, so only the Privy policy allows them.
+var rewardsPayoutMethods = []string{"proposeRewardsWallet", "acceptRewardsWallet"}
+
+// abiFragment is method m of a as a one-entry JSON ABI, built from the tools' own ABI. The
+// transaction methods take only flat types.
+func abiFragment(a *abi.ABI, m string) []any {
+	method := a.Methods[m]
 	inputs := make([]any, len(method.Inputs))
 	for i, in := range method.Inputs {
 		inputs[i] = map[string]any{"name": in.Name, "type": in.Type.String()}
@@ -81,14 +87,16 @@ type policyInputs struct {
 	TurnkeyUserID string
 	Wallet        string   // Turnkey: the wallet account address every ALLOW is scoped to
 	AgentIDs      []string // decimal; the only agents AgentWalletSet may name. None: no AgentWalletSet
+	// decimal; Privy: the only merchants whose rewards wallet this wallet may be. None: no rewards rules
+	RewardsMerchantIDs []string
 }
 
 func templatePolicyInputs() policyInputs {
 	addrs := map[protocolKey]string{}
-	for _, k := range []protocolKey{keyReviewRegistry, keyEscrow, keyMerchantRegistry, keyProductRegistry, keySplitRouter, keyAgentRegistry} {
+	for _, k := range []protocolKey{keyReviewRegistry, keyEscrow, keyMerchantRegistry, keyProductRegistry, keySplitRouter, keyAgentRegistry, keyRewardsPayout} {
 		addrs[k] = "<" + string(k) + ">"
 	}
-	return policyInputs{ChainID: "<CHAIN_ID>", Addrs: addrs, USDC: "<USDC>", MaxValue: "<MAX_PAYMENT>", TurnkeyUserID: "<TURNKEY_SIGNER_USER_ID>", Wallet: "<WALLET>", AgentIDs: []string{"<AGENT_ID>"}}
+	return policyInputs{ChainID: "<CHAIN_ID>", Addrs: addrs, USDC: "<USDC>", MaxValue: "<MAX_PAYMENT>", TurnkeyUserID: "<TURNKEY_SIGNER_USER_ID>", Wallet: "<WALLET>", AgentIDs: []string{"<AGENT_ID>"}, RewardsMerchantIDs: []string{"<REWARDS_MERCHANT_ID>"}}
 }
 
 const zero32 = "0x0000000000000000000000000000000000000000000000000000000000000000"
@@ -265,18 +273,32 @@ func privyPolicyDoc(in policyInputs) map[string]any {
 	rtd := sampleReceiveTypedData()
 	rules = append(rules, map[string]any{"name": "allow " + erc3009ReceiveAuthorizationType, "method": "eth_signTypedData_v4", "action": "ALLOW",
 		"conditions": append(domainConds(in.USDC), msgCond(rtd, "to", "eq", in.Addrs[keySplitRouter]), msgCond(rtd, "value", "lte", in.MaxValue))})
+	calldataCond := func(a *abi.ABI, m, field, value string) map[string]any {
+		return map[string]any{"field_source": "ethereum_calldata", "field": field, "abi": abiFragment(a, m), "operator": "eq", "value": value}
+	}
+	allowTx := func(name, to string, a *abi.ABI, m string, extra ...any) {
+		rules = append(rules, map[string]any{"name": "allow " + name, "method": "eth_signTransaction", "action": "ALLOW",
+			"conditions": append([]any{
+				map[string]any{"field_source": "ethereum_transaction", "field": "chain_id", "operator": "eq", "value": in.ChainID},
+				map[string]any{"field_source": "ethereum_transaction", "field": "to", "operator": "eq", "value": to},
+				map[string]any{"field_source": "ethereum_transaction", "field": "value", "operator": "eq", "value": "0x0"},
+				// Privy's ethereum_transaction exposes only to/value/chain_id; the function is matched
+				// by decoding the calldata against its ABI fragment.
+				calldataCond(a, m, "function_name", m),
+			}, extra...)})
+	}
 	for _, k := range txContracts {
 		for _, m := range txMethods[k] {
-			rules = append(rules, map[string]any{"name": "allow " + string(k) + "." + m, "method": "eth_signTransaction", "action": "ALLOW",
-				"conditions": []any{
-					map[string]any{"field_source": "ethereum_transaction", "field": "chain_id", "operator": "eq", "value": in.ChainID},
-					map[string]any{"field_source": "ethereum_transaction", "field": "to", "operator": "eq", "value": in.Addrs[k]},
-					map[string]any{"field_source": "ethereum_transaction", "field": "value", "operator": "eq", "value": "0x0"},
-					// Privy's ethereum_transaction exposes only to/value/chain_id; the function is matched
-					// by decoding the calldata against its ABI fragment.
-					map[string]any{"field_source": "ethereum_calldata", "field": "function_name", "abi": abiFragment(k, m), "operator": "eq", "value": m},
-				}})
+			allowTx(string(k)+"."+m, in.Addrs[k], txABIs[k], m)
 		}
+	}
+	if payout, ok := in.Addrs[keyRewardsPayout]; ok && len(in.RewardsMerchantIDs) > 0 {
+		for _, id := range in.RewardsMerchantIDs {
+			for _, m := range rewardsPayoutMethods {
+				allowTx(m+" for "+id, payout, &rewardsPayoutABI, m, calldataCond(&rewardsPayoutABI, m, m+".merchantId", id))
+			}
+		}
+		allowTx("USDC.approve to "+string(keyRewardsPayout), in.USDC, &usdcABI, "approve", calldataCond(&usdcABI, "approve", "approve.spender", payout))
 	}
 	// personal_sign cannot pass as a typed-data or transaction signature (EIP-191 prefix), so it
 	// cannot reach anything the rules above protect. Privy evaluates message conditions only on
@@ -347,7 +369,7 @@ func cdpPolicyDoc(in policyInputs) map[string]any {
 			rules = append(rules, accept("signEvmTransaction", []any{
 				map[string]any{"type": "evmAddress", "addresses": []string{in.Addrs[k]}, "operator": "in"},
 				map[string]any{"type": "ethValue", "ethValue": "0", "operator": "=="},
-				map[string]any{"type": "evmData", "abi": abiFragment(k, m), "conditions": []any{map[string]any{"function": m}}},
+				map[string]any{"type": "evmData", "abi": abiFragment(txABIs[k], m), "conditions": []any{map[string]any{"function": m}}},
 			}))
 		}
 	}
@@ -390,6 +412,22 @@ func renderPolicy(provider string, in policyInputs) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// decimalIDs parses a comma-separated list of non-negative decimal ids.
+func decimalIDs(list string) ([]string, error) {
+	var ids []string
+	for _, id := range strings.Split(list, ",") {
+		if id = strings.TrimSpace(id); id == "" {
+			continue
+		}
+		n, ok := new(big.Int).SetString(id, 10)
+		if !ok || n.Sign() < 0 {
+			return nil, fmt.Errorf("%q is not a decimal id", id)
+		}
+		ids = append(ids, n.String())
+	}
+	return ids, nil
+}
+
 // runPolicyCLI is `opensouk-signer policy`: print a provider policy for this signer's chain, with
 // the contract addresses resolved the way the tools resolve them.
 func runPolicyCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -402,6 +440,7 @@ func runPolicyCLI(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	tkUser := fs.String("turnkey-user-id", "", "Turnkey user id of the signer's API user (turnkey only)")
 	wallet := fs.String("wallet", "", "Turnkey wallet account address the policies are scoped to (turnkey only)")
 	agentIDs := fs.String("agent-id", "", "comma-separated agent ids this wallet may be bound to with sign_agent_wallet_set")
+	rewardsIDs := fs.String("rewards-merchant-id", "", "comma-separated merchant ids whose rewards wallet this wallet may be with setup_rewards_wallet (privy only)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -413,14 +452,35 @@ func runPolicyCLI(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return fail("--provider must be turnkey, privy, or cdp")
 	}
 	in := templatePolicyInputs()
+	if *rewardsIDs != "" && *provider != "privy" {
+		fmt.Fprintf(stderr, "opensouk-signer policy: --rewards-merchant-id has no effect for %s: setup_rewards_wallet is not available there\n", *provider)
+	}
 	if !*template {
+		var err error
+		if in.RewardsMerchantIDs = nil; *provider == "privy" {
+			if in.RewardsMerchantIDs, err = decimalIDs(*rewardsIDs); err != nil {
+				return fail("--rewards-merchant-id %v", err)
+			}
+			if len(in.RewardsMerchantIDs) == 0 {
+				fmt.Fprintln(stderr, "opensouk-signer policy: no --rewards-merchant-id, so the policy lets this wallet be no merchant's rewards wallet and setup_rewards_wallet will be refused")
+			}
+		}
 		chainID, err := configuredChainID()
 		if err != nil {
 			return fail("%v", err)
 		}
 		in.ChainID = strconv.FormatInt(chainID, 10)
 		for k := range in.Addrs {
+			if k == keyRewardsPayout && len(in.RewardsMerchantIDs) == 0 {
+				delete(in.Addrs, k)
+				continue
+			}
 			a, err := resolveAddress(ctx, chainID, k)
+			if k == keyRewardsPayout && errors.Is(err, errAddressNotSet) {
+				delete(in.Addrs, k)
+				fmt.Fprintf(stderr, "opensouk-signer policy: chain %d has no %s contract yet, so the policy leaves out its rules and setup_rewards_wallet will be refused\n", chainID, k)
+				continue
+			}
 			if err != nil {
 				return fail("%v", err)
 			}
@@ -454,16 +514,9 @@ func runPolicyCLI(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		}
 	}
 	if !*template {
-		in.AgentIDs = nil
-		for _, id := range strings.Split(*agentIDs, ",") {
-			if id = strings.TrimSpace(id); id == "" {
-				continue
-			}
-			n, ok := new(big.Int).SetString(id, 10)
-			if !ok || n.Sign() < 0 {
-				return fail("--agent-id %q is not a decimal agent id", id)
-			}
-			in.AgentIDs = append(in.AgentIDs, n.String())
+		var err error
+		if in.AgentIDs, err = decimalIDs(*agentIDs); err != nil {
+			return fail("--agent-id %v", err)
 		}
 		if len(in.AgentIDs) == 0 {
 			fmt.Fprintln(stderr, "opensouk-signer policy: no --agent-id, so the policy allows no AgentWalletSet and sign_agent_wallet_set will be refused")

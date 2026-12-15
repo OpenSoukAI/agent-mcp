@@ -443,8 +443,12 @@ func TestTxMethodsMatchTheTools(t *testing.T) {
 			}
 		}
 	}
+	for _, m := range rewardsPayoutMethods {
+		listed[m] = true
+	}
+	listed["approve"] = true // USDC, pinned to the payout contract: TestPolicy_RewardsWallet
 	if !reflect.DeepEqual(used, listed) {
-		t.Fatalf("tools send %v, txMethods lists %v", used, listed)
+		t.Fatalf("tools send %v, the policies list %v", used, listed)
 	}
 }
 
@@ -532,6 +536,7 @@ func TestPolicyCLI(t *testing.T) {
 		"REVIEW_REGISTRY_ADDRESS": "0x00000000000000000000000000000000000000A1", "COMMISSION_ESCROW_ADDRESS": "0x00000000000000000000000000000000000000A2",
 		"MERCHANT_REGISTRY_ADDRESS": "0x00000000000000000000000000000000000000A3", "PRODUCT_REGISTRY_ADDRESS": "0x00000000000000000000000000000000000000A4",
 		"SPLIT_ROUTER_ADDRESS": "0x00000000000000000000000000000000000000A5", "AGENT_REGISTRY_ADDRESS": "0x00000000000000000000000000000000000000A6",
+		"MERCHANT_REWARDS_PAYOUT_ADDRESS": "0x00000000000000000000000000000000000000A7",
 	}
 	for k, v := range addrs {
 		t.Setenv(k, v)
@@ -549,7 +554,7 @@ func TestPolicyCLI(t *testing.T) {
 	if code, _, e := run("--provider", "turnkey", "--usdc", "0x00000000000000000000000000000000000000B1", "--max-payment", "5000000"); code == 0 || !strings.Contains(e, "turnkey-user-id") {
 		t.Fatalf("a Turnkey policy without the signer user must be refused, got %d %q", code, e)
 	}
-	code, out, e := run("--provider", "privy", "--usdc", "0x00000000000000000000000000000000000000B1", "--max-payment", "5000000", "--agent-id", "12")
+	code, out, e := run("--provider", "privy", "--usdc", "0x00000000000000000000000000000000000000B1", "--max-payment", "5000000", "--agent-id", "12", "--rewards-merchant-id", "4")
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, e)
 	}
@@ -600,7 +605,7 @@ func TestPrivyPolicyBoundsTxValueAndPersonalSign(t *testing.T) {
 }
 
 func TestPrivyTxRulesArePerFunction(t *testing.T) {
-	n := 0
+	n := 3 // the two payout methods and the USDC approve
 	for _, ms := range txMethods {
 		n += len(ms)
 	}
@@ -621,7 +626,7 @@ func TestPrivyCalldataFragmentsMatchSelectors(t *testing.T) {
 	for _, r := range privyRules(t) {
 		for _, c := range r["conditions"].([]any) {
 			cond := c.(map[string]any)
-			if cond["field_source"] != "ethereum_calldata" {
+			if cond["field_source"] != "ethereum_calldata" || cond["field"] != "function_name" {
 				continue
 			}
 			frag, _ := json.Marshal(cond["abi"])
@@ -634,7 +639,7 @@ func TestPrivyCalldataFragmentsMatchSelectors(t *testing.T) {
 			if !ok {
 				t.Fatalf("rule %v: fragment has no %s", r["name"], name)
 			}
-			found := false
+			found := bytes.Equal(m.ID, rewardsPayoutABI.Methods[name].ID) || bytes.Equal(m.ID, usdcABI.Methods[name].ID)
 			for k, ms := range txMethods {
 				for _, want := range ms {
 					if want == name && hexutil.Encode(m.ID) == hexSelector(k, want) {
@@ -648,8 +653,8 @@ func TestPrivyCalldataFragmentsMatchSelectors(t *testing.T) {
 			seen++
 		}
 	}
-	if seen != 10 {
-		t.Fatalf("%d calldata conditions, want 10", seen)
+	if seen != 13 {
+		t.Fatalf("%d function_name conditions, want 13", seen)
 	}
 }
 
@@ -781,7 +786,7 @@ func TestPoliciesPinAgentWalletSetToAgentIDs(t *testing.T) {
 
 func TestPolicyCLIAgentIDs(t *testing.T) {
 	t.Setenv("CHAIN_ID", "84532")
-	for _, k := range []string{"REVIEW_REGISTRY_ADDRESS", "COMMISSION_ESCROW_ADDRESS", "MERCHANT_REGISTRY_ADDRESS", "PRODUCT_REGISTRY_ADDRESS", "SPLIT_ROUTER_ADDRESS", "AGENT_REGISTRY_ADDRESS"} {
+	for _, k := range []string{"REVIEW_REGISTRY_ADDRESS", "COMMISSION_ESCROW_ADDRESS", "MERCHANT_REGISTRY_ADDRESS", "PRODUCT_REGISTRY_ADDRESS", "SPLIT_ROUTER_ADDRESS", "AGENT_REGISTRY_ADDRESS", "MERCHANT_REWARDS_PAYOUT_ADDRESS"} {
 		t.Setenv(k, "0x00000000000000000000000000000000000000A1")
 	}
 	resetAddressCache()
@@ -799,5 +804,249 @@ func TestPolicyCLIAgentIDs(t *testing.T) {
 	}
 	if code, out, e := run(); code != 0 || strings.Contains(out, "AgentWalletSet") || !strings.Contains(e, "--agent-id") {
 		t.Fatalf("without --agent-id: want no AgentWalletSet and a note on stderr, got %d %q", code, e)
+	}
+}
+
+// privyAllowsTx evaluates the policy's transaction rules as Privy documents them: a rule applies when
+// all its conditions hold, and a transaction no rule allows is refused.
+func privyAllowsTx(t *testing.T, doc map[string]any, chainID string, to common.Address, value string, data []byte) bool {
+	t.Helper()
+	holds := func(cond map[string]any) bool {
+		var got string
+		switch field := cond["field"].(string); cond["field_source"] {
+		case "ethereum_transaction":
+			got = map[string]string{"chain_id": chainID, "to": to.Hex(), "value": value}[field]
+		case "ethereum_calldata":
+			frag, _ := json.Marshal(cond["abi"])
+			parsed, err := abi.JSON(bytes.NewReader(frag))
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, err := parsed.MethodById(data)
+			if err != nil {
+				return false
+			}
+			if got = m.Name; field == "function_name" {
+				break
+			}
+			fn, arg, _ := strings.Cut(field, ".")
+			args := map[string]any{}
+			if fn != m.Name || m.Inputs.UnpackIntoMap(args, data[4:]) != nil || args[arg] == nil {
+				return false
+			}
+			got = fmt.Sprint(args[arg])
+		default:
+			t.Fatalf("condition on %v in a transaction rule", cond["field_source"])
+		}
+		if cond["operator"] != "eq" {
+			t.Fatalf("transaction condition with operator %v", cond["operator"])
+		}
+		return strings.EqualFold(got, cond["value"].(string))
+	}
+	for _, r := range doc["rules"].([]any) {
+		rule := r.(map[string]any)
+		if rule["method"] != "eth_signTransaction" {
+			continue
+		}
+		all := true
+		for _, c := range rule["conditions"].([]any) {
+			all = all && holds(c.(map[string]any))
+		}
+		if all {
+			return rule["action"] == "ALLOW"
+		}
+	}
+	return false
+}
+
+func TestPolicy_RewardsWallet(t *testing.T) {
+	for _, k := range []string{"REVIEW_REGISTRY_ADDRESS", "COMMISSION_ESCROW_ADDRESS", "MERCHANT_REGISTRY_ADDRESS", "PRODUCT_REGISTRY_ADDRESS", "SPLIT_ROUTER_ADDRESS"} {
+		t.Setenv(k, "0x00000000000000000000000000000000000000A1")
+	}
+	run := func(provider string, args ...string) (int, string, string) {
+		var out, errb bytes.Buffer
+		resetAddressCache()
+		code := runPolicyCLI(context.Background(), append([]string{"--provider", provider, "--usdc", rwUSDC.Hex(), "--max-payment", "5", "--agent-id", "12",
+			"--turnkey-user-id", "u1", "--wallet", "0x2ad0aadd90f07263402c01d378740598073e7375"}, args...), &out, &errb)
+		return code, out.String(), errb.String()
+	}
+	pack := func(a *abi.ABI, m string, args ...any) []byte {
+		b, err := a.Pack(m, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	propose := func(id int64) []byte {
+		return pack(&rewardsPayoutABI, "proposeRewardsWallet", big.NewInt(id), rwUSDC)
+	}
+	accept := func(id int64) []byte { return pack(&rewardsPayoutABI, "acceptRewardsWallet", big.NewInt(id)) }
+	noRules := func(t *testing.T, out string) {
+		t.Helper()
+		if strings.Contains(out, "RewardsWallet") || strings.Contains(out, "approve") || strings.Contains(out, "<") {
+			t.Fatal("the policy has a rewards wallet rule or a placeholder")
+		}
+	}
+	approve := func(spender common.Address) []byte { return pack(&usdcABI, "approve", spender, big.NewInt(1000000)) }
+	other := common.HexToAddress("0x00000000000000000000000000000000000000E1")
+
+	t.Run("privy", func(t *testing.T) {
+		newRewardsChain(t)
+		code, out, e := run("privy", "--rewards-merchant-id", "4, 9")
+		if code != 0 || e != "" {
+			t.Fatalf("exit %d: %s", code, e)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(out), &doc); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name  string
+			chain string
+			to    common.Address
+			value string
+			data  []byte
+			want  bool
+		}{
+			{"propose for a named merchant", "84532", rwPayout, "0x0", propose(4), true},
+			{"propose for the other named merchant", "84532", rwPayout, "0x0", propose(9), true},
+			{"propose for a merchant not named", "84532", rwPayout, "0x0", propose(5), false},
+			{"accept for a named merchant", "84532", rwPayout, "0x0", accept(4), true},
+			{"accept for the other named merchant", "84532", rwPayout, "0x0", accept(9), true},
+			{"accept for a merchant not named", "84532", rwPayout, "0x0", accept(5), false},
+			{"approve the payout contract", "84532", rwUSDC, "0x0", approve(rwPayout), true},
+			{"approve another spender", "84532", rwUSDC, "0x0", approve(other), false},
+			{"approve on another token", "84532", other, "0x0", approve(rwPayout), false},
+			{"approve on another chain", "8453", rwUSDC, "0x0", approve(rwPayout), false},
+			{"approve with ETH", "84532", rwUSDC, "0x1", approve(rwPayout), false},
+			{"approve on the payout contract", "84532", rwPayout, "0x0", approve(rwPayout), false},
+			{"propose on USDC", "84532", rwUSDC, "0x0", propose(4), false},
+			{"propose on another chain", "8453", rwPayout, "0x0", propose(4), false},
+			{"propose with ETH", "84532", rwPayout, "0x1", propose(4), false},
+		} {
+			if got := privyAllowsTx(t, doc, tc.chain, tc.to, tc.value, tc.data); got != tc.want {
+				t.Errorf("%s: allowed %v, want %v", tc.name, got, tc.want)
+			}
+		}
+		// The evaluator above reads the field names the same way the rules write them, so pin them to
+		// the form Privy documents: function_name.param_name.
+		for field, n := range map[string]int{"approve.spender": 1, "proposeRewardsWallet.merchantId": 2, "acceptRewardsWallet.merchantId": 2} {
+			if got := strings.Count(out, `"field": "`+field+`"`); got != n {
+				t.Errorf("%d conditions on %q, want %d", got, field, n)
+			}
+		}
+	})
+
+	t.Run("privy, no merchant named", func(t *testing.T) {
+		newRewardsChain(t)
+		for _, rpc := range []string{os.Getenv("BASE_RPC_URL"), "http://127.0.0.1:1"} {
+			t.Setenv("BASE_RPC_URL", rpc)
+			code, out, e := run("privy")
+			if code != 0 || strings.Count(e, "\n") != 1 || !strings.Contains(e, "--rewards-merchant-id") || !strings.Contains(e, "setup_rewards_wallet will be refused") {
+				t.Fatalf("exit %d, stderr %q; want 0 and one line", code, e)
+			}
+			noRules(t, out)
+		}
+	})
+
+	t.Run("privy, bad merchant id", func(t *testing.T) {
+		newRewardsChain(t)
+		for _, id := range []string{"x", "4,-1", "0x4"} {
+			if code, out, e := run("privy", "--rewards-merchant-id", id); code == 0 || out != "" || !strings.Contains(e, "--rewards-merchant-id") {
+				t.Fatalf("%q: exit %d, stderr %q", id, code, e)
+			}
+		}
+	})
+
+	t.Run("privy without a payout contract", func(t *testing.T) {
+		for name, setup := range map[string]func(c *rewardsChain){
+			"registry reverts": func(c *rewardsChain) { c.parUnset = true },
+			"registry answers zero": func(*rewardsChain) {
+				orig := callPAR
+				callPAR = func(context.Context, int64, common.Address, protocolKey) (common.Address, error) {
+					return common.Address{}, nil
+				}
+				t.Cleanup(func() { callPAR = orig })
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				c := newRewardsChain(t)
+				t.Setenv("MERCHANT_REWARDS_PAYOUT_ADDRESS", "")
+				setup(c)
+				code, out, e := run("privy", "--rewards-merchant-id", "4")
+				if code != 0 || strings.Count(e, "\n") != 1 || !strings.Contains(e, "MERCHANT_REWARDS_PAYOUT") || !strings.Contains(e, "setup_rewards_wallet") {
+					t.Fatalf("exit %d, stderr %q; want 0 and one line that names what is left out", code, e)
+				}
+				noRules(t, out)
+			})
+		}
+	})
+
+	t.Run("privy, registry unreadable", func(t *testing.T) {
+		newRewardsChain(t)
+		t.Setenv("MERCHANT_REWARDS_PAYOUT_ADDRESS", "")
+		t.Setenv("BASE_RPC_URL", "http://127.0.0.1:1")
+		if code, out, e := run("privy", "--rewards-merchant-id", "4"); code == 0 || out != "" || !strings.Contains(e, "MERCHANT_REWARDS_PAYOUT") {
+			t.Fatalf("exit %d, stderr %q; an RPC error must fail the command", code, e)
+		}
+	})
+
+	for _, provider := range []string{"turnkey", "cdp"} {
+		t.Run(provider, func(t *testing.T) {
+			newRewardsChain(t)
+			code, out, e := run(provider)
+			if code != 0 || strings.Contains(strings.ToLower(out), strings.ToLower(rwPayout.Hex())) ||
+				strings.Contains(out, `"approve"`) || strings.Contains(out, hexutil.Encode(usdcABI.Methods["approve"].ID)) {
+				t.Fatalf("exit %d %s; the %s policy must have no rewards wallet rule", code, e, provider)
+			}
+			t.Setenv("MERCHANT_REWARDS_PAYOUT_ADDRESS", "")
+			t.Setenv("BASE_RPC_URL", "http://127.0.0.1:1")
+			if code, _, e := run(provider); code != 0 || e != "" {
+				t.Fatalf("exit %d %q; the %s policy does not need the payout address", code, e, provider)
+			}
+			code, with, e := run(provider, "--rewards-merchant-id", "4")
+			if code != 0 || with != out || strings.Count(e, "\n") != 1 || !strings.Contains(e, "--rewards-merchant-id has no effect") {
+				t.Fatalf("exit %d %q; the flag must change nothing and say so", code, e)
+			}
+		})
+	}
+}
+
+// Turnkey and CDP got no new rule in v3.
+func TestPolicyV3ChangesOnlyTheVersionOnTurnkeyAndCDP(t *testing.T) {
+	for _, p := range []string{"turnkey", "cdp"} {
+		v2, err := os.ReadFile("../../docs/signer-policies/" + p + ".v2.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		v3, err := os.ReadFile("../../docs/signer-policies/" + p + ".v3.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(bytes.ReplaceAll(v2, []byte("v2"), []byte("v3")), v3) {
+			t.Errorf("%s.v3.json differs from v2 in more than the version", p)
+		}
+	}
+}
+
+// Privy rejects a policy with a rule name above 50 characters.
+func TestPrivyPolicyRuleNamesFit(t *testing.T) {
+	in := templatePolicyInputs()
+	longest := "9223372036854775807"
+	in.AgentIDs, in.RewardsMerchantIDs = []string{longest}, []string{longest}
+	raw, err := renderPolicy("privy", in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Rules []struct{ Name string }
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Rules) == 0 {
+		t.Fatalf("%d rules, %v", len(doc.Rules), err)
+	}
+	for _, r := range doc.Rules {
+		if len(r.Name) > 50 {
+			t.Errorf("%d characters: %s", len(r.Name), r.Name)
+		}
 	}
 }

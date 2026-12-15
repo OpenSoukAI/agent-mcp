@@ -81,6 +81,19 @@ reports only the entries it recorded itself (same chain, facilitator and SplitRo
 same chain, such as a mainnet-test signer next to prod, must set its own `FACILITATOR_ORIGIN`. Set
 `SIGNER_RESPONSE_DIR` too if it should keep a separate outbox.
 
+### Merchants this signer may pay rewards for
+
+| Variable | Default | Use |
+|---|---|---|
+| `REWARDS_MERCHANT_IDS` | none | Comma-separated merchant ids. `setup_rewards_wallet` sends a transaction only for these |
+
+List only a merchant whose reviewers this signer's wallet should pay. Owning the merchant id on-chain is not
+enough: anyone can transfer a merchant identity to your wallet. There is no wildcard, a malformed entry stops
+the signer at startup, and a change needs a restart. Removing an id stops new steps only: a wallet already
+bound and approved keeps paying until its approval is set to 0, or the owner or the wallet itself unbinds it
+(`clearRewardsWallet`). A Privy wallet also needs a policy made with
+`--rewards-merchant-id` (see [docs/signer-policies](docs/signer-policies/README.md)).
+
 ### Custom MCP URL
 
 By default the setup script points to `http://localhost:8081/mcp` (local backend).
@@ -276,7 +289,7 @@ key too, and each request goes to them as EIP-712 typed data or a whole transact
 policy engine can refuse anything outside
 [the OpenSouk policy](docs/signer-policies/README.md): the eight commitment types and
 `AgentWalletSet` in their own domains, `ReceiveWithAuthorization` to the SplitRouter up to a
-ceiling, and the ten contract functions the transaction tools call. The signer never asks any
+ceiling, and the contract functions the transaction tools call. The signer never asks any
 provider for a raw-hash signature, and the policy denies one: a raw hash can be any signature.
 
 You create the wallet under your own provider account; OpenSouk never holds a provider

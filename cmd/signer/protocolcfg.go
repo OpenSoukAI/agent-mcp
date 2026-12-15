@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -39,6 +40,7 @@ const (
 	keyProductRegistry  protocolKey = "PRODUCT_REGISTRY"
 	keySplitRouter      protocolKey = "SPLIT_ROUTER"
 	keyAgentRegistry    protocolKey = "AGENT_REGISTRY" // the ERC-8004 IdentityRegistry
+	keyRewardsPayout    protocolKey = "MERCHANT_REWARDS_PAYOUT"
 )
 
 // envVar is the override variable for a key. ESCROW keeps its historical name.
@@ -98,6 +100,9 @@ func resetAddressCache() {
 	routerTokenMu.Unlock()
 }
 
+// errAddressNotSet: the registry answered and holds no address for the key.
+var errAddressNotSet = errors.New("has no address for")
+
 // callPAR is the on-chain lookup, replaceable in tests.
 var callPAR = parGetAddress
 
@@ -125,7 +130,7 @@ func resolveAddress(ctx context.Context, chainID int64, key protocolKey) (common
 		return common.Address{}, fmt.Errorf("resolve %s from ProtocolAddressRegistry %s on chain %d: %w", key, par.Hex(), chainID, err)
 	}
 	if addr == (common.Address{}) {
-		return common.Address{}, fmt.Errorf("ProtocolAddressRegistry %s on chain %d has no address for %s", par.Hex(), chainID, key)
+		return common.Address{}, fmt.Errorf("ProtocolAddressRegistry %s on chain %d %w %s", par.Hex(), chainID, errAddressNotSet, key)
 	}
 	addrCacheMu.Lock()
 	addrCache[cacheKey] = addr
@@ -141,7 +146,10 @@ var parABI = func() abi.ABI {
 	return a
 }()
 
-// parGetAddress reads ProtocolAddressRegistry.getAddress(keccak256(key)) over BASE_RPC_URL.
+var parNotSet = newRevertTable(map[string]string{"AddressNotSet(bytes32)": ""})
+
+// parGetAddress reads ProtocolAddressRegistry.getAddress(keccak256(key)) over BASE_RPC_URL. A key
+// the registry does not hold is the zero address.
 func parGetAddress(ctx context.Context, chainID int64, par common.Address, key protocolKey) (common.Address, error) {
 	client, _, err := dialChain(ctx, strconv.FormatInt(chainID, 10))
 	if err != nil {
@@ -153,6 +161,9 @@ func parGetAddress(ctx context.Context, chainID int64, par common.Address, key p
 		return common.Address{}, err
 	}
 	out, err := client.CallContract(ctx, ethereum.CallMsg{To: &par, Data: data}, nil)
+	if _, unset := parNotSet.lookupErr(err); unset {
+		return common.Address{}, nil
+	}
 	if err != nil {
 		return common.Address{}, fmt.Errorf("getAddress(%s): %w", key, err)
 	}
@@ -220,7 +231,7 @@ func warnAddressOverrides(chainID int64, w io.Writer) {
 	if _, known := parByChain[chainID]; !known {
 		return
 	}
-	for _, k := range []protocolKey{keyReviewRegistry, keyEscrow, keyMerchantRegistry, keyProductRegistry, keySplitRouter, keyAgentRegistry} {
+	for _, k := range []protocolKey{keyReviewRegistry, keyEscrow, keyMerchantRegistry, keyProductRegistry, keySplitRouter, keyAgentRegistry, keyRewardsPayout} {
 		if os.Getenv(k.envVar()) != "" {
 			fmt.Fprintf(w, "opensouk-signer: %s overrides the ProtocolAddressRegistry value on chain %d; unset it unless you are testing\n", k.envVar(), chainID)
 		}

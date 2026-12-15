@@ -205,8 +205,8 @@ func handleSignTosAcceptance(ctx context.Context, _ *sdkmcp.CallToolRequest, in 
 		return nil, signTosAcceptanceOutput{}, err
 	}
 	if _, ok := key.(*privySigner); ok {
-		// Provider policy v2 (docs/signer-policies) allows no TosAcceptance, so Privy would refuse it.
-		return nil, signTosAcceptanceOutput{}, fmt.Errorf("%s: the Privy policy (v2) does not allow signing the Terms of Service; nothing was signed. Accept them from the dashboard with the owner wallet", tool)
+		// No provider policy (docs/signer-policies) allows TosAcceptance, so Privy would refuse it.
+		return nil, signTosAcceptanceOutput{}, fmt.Errorf("%s: the Privy policy does not allow signing the Terms of Service; nothing was signed. Accept them from the dashboard with the owner wallet", tool)
 	}
 	hash, err := hexutil.Decode(target.Hash)
 	if err != nil || len(hash) != 32 {

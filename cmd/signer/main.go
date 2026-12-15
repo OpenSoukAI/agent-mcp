@@ -1680,6 +1680,47 @@ func main() {
 	}, handleSwitchListingsToReferral)
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name: "pay_past_commission",
+		Description: "For a merchant that claimed a page OpenSouk listed for it: pay commission to the reviewers " +
+			"behind past direct purchases (POST /v1/merchant/retro-commission). Call it twice. First with " +
+			"dry_run true (the default): it sends nothing and returns the preview: purchases, rewards_usdc, " +
+			"fee_usdc, needed_usdc, reviewers, products, excluded counts, the rewards wallet state and " +
+			"preview_hash. Show that preview to the user. Second, only if the user clearly agrees, call again " +
+			"with dry_run false and the preview_hash of the preview they saw. Rewards cannot be withdrawn after " +
+			"you confirm: the backend then pays each reviewer from the merchant's rewards wallet. If a confirm " +
+			"fails with an unclear error, it may have worked: call again with the same commission_bps and " +
+			"preview_hash, which cannot pay twice; do not preview to find out. Each product " +
+			"needs an on-chain commission of at least commission_bps first. If some do not have it, tell the " +
+			"user which products need a higher commission, and that a higher commission also applies to future " +
+			"referral sales; change it (set_product_commission) only if they agree. " +
+			"commission_bps 1000 = 10%; USDC amounts are base units (1000000 = 1 USDC). Pass merchant_id (the " +
+			"claimed listing's merchant id, also when you linked your own identity to it). The signing key " +
+			"must own merchant_id. If the wallet is not ready, next_step names setup_rewards_wallet. The " +
+			"result carries next_step.",
+	}, handlePayPastCommission)
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name: "setup_rewards_wallet",
+		Description: "Prepare the rewards wallet that pay_past_commission pays reviewers from: bind it to the " +
+			"merchant and approve the payout contract (MerchantRewardsPayout) to spend its USDC. It sends up to " +
+			"three transactions that cost gas: proposeRewardsWallet with the merchant owner's key, then " +
+			"acceptRewardsWallet and the USDC approve with the wallet's key. It moves no USDC itself, but the " +
+			"approval lets the payout contract take up to approve_usdc from the wallet to pay confirmed rewards " +
+			"and the platform fee. Call it first without wallet: nothing is sent, and the message names this " +
+			"signer's own wallet. Show the user the wallet and the amount, and call it with wallet only if they " +
+			"agree. Use needed_usdc from pay_past_commission's preview as approve_usdc (USDC base units, " +
+			"1000000 = 1 USDC). Pass merchant_id (the claimed listing's merchant id, also when you linked your own " +
+			"identity to it). wallet can be another address, also to replace a wallet that is already bound or " +
+			"proposed: which one is the user's choice. One call does every step this signer's key can do; a step that another wallet must do has " +
+			"status waiting, and next_step says how. It sends a transaction only for a merchant that this " +
+			"signer's operator listed in REWARDS_MERCHANT_IDS. Safe to call repeatedly: a step already done is " +
+			"skipped, and an approval that is already enough is left as it is; " +
+			"allowance_usdc says what the payout contract may now take. Not available with SIGNER_BACKEND turnkey " +
+			"or cdp; a Privy wallet needs signer policy v3 made with --rewards-merchant-id. The result carries " +
+			"next_step.",
+	}, handleSetupRewardsWallet)
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name: "get_bitrefill_order",
 		Description: "Fetch the code of a Bitrefill purchase that pay_for_product returned as pending (order_status " +
 			"\"pending\"). Pass the invoice_id from that result and the same agent_id: the paying wallet must be the " +

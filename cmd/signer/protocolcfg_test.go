@@ -208,12 +208,13 @@ func TestAttestationOrigin_RejectsBareHost(t *testing.T) {
 
 func TestWarnAddressOverrides_KnownChainWarns(t *testing.T) {
 	t.Setenv("REVIEW_REGISTRY_ADDRESS", "0x1111111111111111111111111111111111111111")
+	t.Setenv("MERCHANT_REWARDS_PAYOUT_ADDRESS", "0x1111111111111111111111111111111111111111")
 	t.Setenv("COMMISSION_ESCROW_ADDRESS", "")
 	var buf bytes.Buffer
 	warnAddressOverrides(84532, &buf)
 	out := buf.String()
-	if !strings.Contains(out, "REVIEW_REGISTRY_ADDRESS") || strings.Contains(out, "COMMISSION_ESCROW_ADDRESS") {
-		t.Fatalf("want a warning naming only the set override, got %q", out)
+	if !strings.Contains(out, "REVIEW_REGISTRY_ADDRESS") || !strings.Contains(out, "MERCHANT_REWARDS_PAYOUT_ADDRESS") || strings.Contains(out, "COMMISSION_ESCROW_ADDRESS") {
+		t.Fatalf("want a warning naming only the set overrides, got %q", out)
 	}
 }
 
