@@ -140,6 +140,30 @@ func TestPayPastCommission_NextStep(t *testing.T) {
 	}
 }
 
+// An earlier confirmed run can still be unpaid when the preview has nothing new.
+func TestPayPastCommission_NothingNewButUnpaid(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		ready bool
+		want  string
+	}{
+		{"wallet ready", true, "nothing to reward; but an earlier confirmed run is still unpaid: 4200000 USDC base units. It is paid automatically. Do not say that nothing is owed"},
+		{"wallet not ready", false, "nothing to reward; but an earlier confirmed run is still unpaid: 4200000 USDC base units. It cannot be paid yet; missing: bind a rewards wallet. " +
+			"Show this to the user; if they agree, run setup_rewards_wallet with approve_usdc 4200000 and fund the wallet. Do not say that nothing is owed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := strings.Replace(pastReply(true, false, 0, tc.ready), `"unpaid_before_usdc":"0"`, `"unpaid_before_usdc":"4200000"`, 1)
+			_, out, err := callPast(t, http.StatusOK, reply, pastCommissionInput{MerchantID: "5001", CommissionBps: 1000})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.NextStep != tc.want {
+				t.Errorf("next_step\n got %q\nwant %q", out.NextStep, tc.want)
+			}
+		})
+	}
+}
+
 func TestPayPastCommission_AlreadyConfirmed(t *testing.T) {
 	conf := pastCommissionInput{MerchantID: "5001", CommissionBps: 1000, DryRun: boolPtr(false), PreviewHash: pastHash}
 	_, out, err := callPast(t, http.StatusConflict,
@@ -184,7 +208,10 @@ func TestPayPastCommission_ErrorDetails(t *testing.T) {
 		{"below rate", http.StatusConflict,
 			`{"error":"commission_bps is above the on-chain commission of these products; use at most 500","products":[{"product_id":"` +
 				validTestProductID + `","name":"Facts","commission_bps":500}]}`,
-			false, []string{"use at most 500", "Facts", "commission_bps 500", validTestProductID}, nil},
+			false, []string{"use at most 500", "Facts", "commission_bps 500", validTestProductID, belowRateText}, nil},
+		{"below rate, confirm", http.StatusConflict,
+			`{"error":"set a commission on these products first","products":[{"product_id":"` + validTestProductID + `","name":"Facts","commission_bps":0}]}`,
+			true, []string{belowRateText}, []string{"may have worked"}},
 		{"wallet", http.StatusConflict,
 			`{"error":"the rewards wallet does not cover this run; complete every missing step first","missing":["bind a rewards wallet","approve the payout contract for 42"],"needed_usdc":"42"}`,
 			true, []string{"missing: bind a rewards wallet, approve the payout contract for 42", "needed_usdc: 42",
@@ -197,7 +224,19 @@ func TestPayPastCommission_ErrorDetails(t *testing.T) {
 			true, []string{"not available yet", "nothing was paid by this call; if the message says to retry, call again"},
 			[]string{"may have worked"}},
 		{"not claimed", http.StatusNotFound, `{"error":"not a claimed listing"}`,
-			false, []string{"(404)", "placeholder merchant id"}, nil},
+			false, []string{"(404)", "placeholder merchant id"}, []string{notOfferedText}},
+		{"not claimed, confirm", http.StatusNotFound, `{"error":"not a claimed listing"}`,
+			true, []string{"(404)", "placeholder merchant id"}, []string{notOfferedText, "may have worked"}},
+		{"no such route", http.StatusNotFound, "404 page not found",
+			false, []string{"(404)", notOfferedText}, []string{"claimed listing"}},
+		{"no such route, confirm", http.StatusNotFound, "404 page not found",
+			true, []string{"(404)", notOfferedText}, []string{"claimed listing", "may have worked"}},
+		{"404 with an empty error", http.StatusNotFound, `{"error":""}`,
+			false, []string{notOfferedText}, []string{"claimed listing"}},
+		{"503 from a proxy, confirm", http.StatusServiceUnavailable, "<html>503 Service Temporarily Unavailable</html>",
+			true, []string{lostConfirmText}, []string{"nothing was paid"}},
+		{"503 with another JSON body, confirm", http.StatusServiceUnavailable, `{"message":"no healthy upstream"}`,
+			true, []string{lostConfirmText}, []string{"nothing was paid"}},
 		{"not owner", http.StatusForbidden, `{"error":"only the merchant's owner can set commission"}`,
 			false, []string{"(403)", "owner"}, nil},
 	}
@@ -225,6 +264,11 @@ func TestPayPastCommission_ErrorDetails(t *testing.T) {
 		})
 	}
 }
+
+const (
+	notOfferedText = "this backend does not offer commission on past purchases yet; nothing was paid"
+	belowRateText  = "nothing was paid by this call; tell the user which products need a higher commission, and that a higher commission also applies to future referral sales; change it only if they agree"
+)
 
 const lostConfirmText = "the confirm may have worked; call again with the same commission_bps and preview_hash, which is safe and cannot pay twice; do not preview to find out"
 
@@ -276,6 +320,33 @@ func TestPayPastCommission_LostConfirmAnswer(t *testing.T) {
 			t.Logf("error text: %v", err)
 			if got := strings.Contains(err.Error(), lostConfirmText); got != tc.want {
 				t.Errorf("has lost-confirm text = %v, want %v: %v", got, tc.want, err)
+			}
+		})
+	}
+}
+
+// A confirm that never left this machine cannot have worked.
+func TestPayPastCommission_ConfirmNotSent(t *testing.T) {
+	_, addr := rewardsKey(t, 1)
+	local, _ := rewardsKey(t, 2)
+	for _, tc := range []struct {
+		name, api string
+		ks        *keystore
+		want      string
+	}{
+		{"no REFERRER_API_URL", "", &keystore{fallback: local}, "REFERRER_API_URL"},
+		{"no key", "http://127.0.0.1:1", &keystore{keys: map[string]Signer{"9": local}}, "5001"},
+		{"turnkey", "http://127.0.0.1:1", &keystore{fallback: &turnkeySigner{addr: addr}}, (&turnkeySigner{}).agentAuthRefusal().Error()},
+		{"cdp", "http://127.0.0.1:1", &keystore{fallback: &cdpSigner{addr: addr}}, (&cdpSigner{}).agentAuthRefusal().Error()},
+		{"bad REFERRER_API_URL", "http://bad host", &keystore{fallback: local}, "bad host"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useKeystore(t, tc.ks)
+			t.Setenv("REFERRER_API_URL", tc.api)
+			_, _, err := handlePayPastCommission(t.Context(), nil,
+				pastCommissionInput{MerchantID: "5001", CommissionBps: 1000, DryRun: boolPtr(false), PreviewHash: pastHash})
+			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "may have worked") {
+				t.Fatalf("err = %v, want %q without the lost-confirm advice", err, tc.want)
 			}
 		})
 	}

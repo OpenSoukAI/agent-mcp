@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -329,6 +331,23 @@ func TestSetProductCommission_ValidatesBeforeSending(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.field) {
 				t.Errorf("error does not name %s: %v", tc.field, err)
+			}
+		})
+	}
+}
+
+// BASE_RPC_URL often carries an API key, and a tool error goes to the agent.
+func TestMerchantWrite_ErrorsHideTheRPCURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }))
+	t.Cleanup(srv.Close)
+	for name, url := range map[string]string{"dial": "http://[::1/v2/SECRETKEY123", "transaction": srv.URL + "/v2/SECRETKEY123"} {
+		t.Run(name, func(t *testing.T) {
+			installMerchantKey(t)
+			t.Setenv("BASE_RPC_URL", url)
+			active := true
+			_, _, err := handleSetProductActive(t.Context(), nil, setProductActiveInput{MerchantID: "4", ProductID: validTestProductID, Active: &active})
+			if err == nil || strings.Contains(err.Error(), "SECRETKEY123") || !strings.Contains(err.Error(), rpcURLMask) {
+				t.Fatalf("err = %v, want the RPC URL replaced by %s", err, rpcURLMask)
 			}
 		})
 	}

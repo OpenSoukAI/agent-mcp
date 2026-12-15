@@ -39,13 +39,14 @@ type merchantWrite struct {
 }
 
 // send signs and sends the write, waits for it to be mined, and returns the tx hash and
-// the sending address.
+// the sending address. Its errors are text only: redactRPCErr drops the wrapped error.
 func (w merchantWrite) send(
 	ctx context.Context,
 	merchantID *big.Int,
 	chainIDOverride string,
 	args ...any,
 ) (txHash string, from string, err error) {
+	defer func() { err = redactRPCErr(err) }()
 	keySigner, err := signerKeys.KeyFor(merchantID.String())
 	if err != nil {
 		return "", "", err

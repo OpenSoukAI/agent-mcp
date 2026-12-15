@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"strings"
 
@@ -77,11 +78,17 @@ type pastCommissionOutput struct {
 
 const (
 	pastNextNothing   = "nothing to reward"
+	pastNextUnpaid    = pastNextNothing + "; but an earlier confirmed run is still unpaid: %s USDC base units. %s. Do not say that nothing is owed"
+	pastUnpaidReady   = "It is paid automatically"
+	pastUnpaidMissing = "It cannot be paid yet; missing: %s. Show this to the user; if they agree, run setup_rewards_wallet with approve_usdc %s and fund the wallet"
 	pastNextConfirmed = "rewards are paid automatically; each reviewer gets one payment"
 	pastNextShow      = "show the user this preview; only if they agree, call again with dry_run false and this preview_hash"
 	pastNextWallet    = "show the user this preview; if they want to go on, run setup_rewards_wallet with approve_usdc %s, fund the wallet, then preview again"
 
 	pastNothingPaid = "nothing was paid by this call; "
+	pastNotOffered  = "this backend does not offer commission on past purchases yet; nothing was paid"
+	pastBelowRate   = pastNothingPaid + "tell the user which products need a higher commission, and that a higher commission also applies to future referral sales; " +
+		"change it only if they agree (set_product_commission), then preview again"
 	// A repeat confirm with the same hash returns the batch the first one made.
 	pastLostConfirm = "the confirm may have worked; call again with the same commission_bps and preview_hash, which is safe and cannot pay twice; do not preview to find out"
 	pastAlreadyNote = "an earlier confirm with this preview_hash worked; its amounts are in that preview and are not repeated here, " +
@@ -144,14 +151,15 @@ func handlePayPastCommission(
 	return nil, out, nil
 }
 
-// confirmMayHaveWorked is true for every failure that is not a 4xx or the 503 the endpoint sends
-// before it writes anything.
+// confirmMayHaveWorked is true when the backend may have the confirm and did not refuse it. The
+// endpoint sends its own 503 before it writes anything; a proxy's 503 says nothing about that.
 func confirmMayHaveWorked(err error) bool {
 	var se *restStatusError
-	if !errors.As(err, &se) {
-		return true
+	if errors.As(err, &se) {
+		return se.Status >= 500 && (se.Status != http.StatusServiceUnavailable || backendMessage(se.Body) == "")
 	}
-	return se.Status >= 500 && se.Status != http.StatusServiceUnavailable
+	var sent *maybeSentError
+	return errors.As(err, &sent)
 }
 
 func addAdvice(err error, advice string) error {
@@ -187,18 +195,35 @@ func pastNextStep(out pastCommissionOutput) string {
 	case out.Confirmed:
 		return pastNextConfirmed
 	case out.Purchases == 0:
-		return pastNextNothing
+		if unpaid, ok := new(big.Int).SetString(out.UnpaidBeforeUSDC, 10); !ok || unpaid.Sign() <= 0 {
+			return pastNextNothing
+		}
+		then := pastUnpaidReady
+		if !out.Wallet.Ready {
+			then = fmt.Sprintf(pastUnpaidMissing, strings.Join(out.Wallet.Missing, ", "), out.NeededUSDC)
+		}
+		return fmt.Sprintf(pastNextUnpaid, out.UnpaidBeforeUSDC, then)
 	case !out.Wallet.Ready:
 		return fmt.Sprintf(pastNextWallet, out.NeededUSDC)
 	}
 	return pastNextShow
 }
 
-// withPastDetails adds the fields the backend sends beside "error" to the error text.
+// withPastDetails adds the fields the backend sends beside "error" to the error text, and drops
+// the advice for the endpoint's own 404 and 503 when the endpoint did not answer.
 func withPastDetails(err error) error {
 	var se *restStatusError
-	if !errors.As(err, &se) || len(se.Body) == 0 {
+	if !errors.As(err, &se) {
 		return err
+	}
+	if backendMessage(se.Body) == "" {
+		switch se.Status {
+		case http.StatusNotFound:
+			se.Advice = pastNotOffered
+		case http.StatusServiceUnavailable:
+			se.Advice = ""
+		}
+		return se
 	}
 	var extra struct {
 		Products []struct {
@@ -219,6 +244,7 @@ func withPastDetails(err error) error {
 			ps = append(ps, fmt.Sprintf("%s %s: commission_bps %d", p.Name, p.ProductID, p.CommissionBps))
 		}
 		parts = append(parts, "products: "+strings.Join(ps, "; "))
+		se.Advice = pastBelowRate
 	}
 	if len(extra.Missing) > 0 {
 		parts = append(parts, "missing: "+strings.Join(extra.Missing, ", "))

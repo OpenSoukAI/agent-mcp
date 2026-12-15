@@ -1690,7 +1690,9 @@ func main() {
 			"you confirm: the backend then pays each reviewer from the merchant's rewards wallet. If a confirm " +
 			"fails with an unclear error, it may have worked: call again with the same commission_bps and " +
 			"preview_hash, which cannot pay twice; do not preview to find out. Each product " +
-			"needs an on-chain commission of at least commission_bps first (set_product_commission). " +
+			"needs an on-chain commission of at least commission_bps first. If some do not have it, tell the " +
+			"user which products need a higher commission, and that a higher commission also applies to future " +
+			"referral sales; change it (set_product_commission) only if they agree. " +
 			"commission_bps 1000 = 10%; USDC amounts are base units (1000000 = 1 USDC). Pass merchant_id (the " +
 			"claimed listing's merchant id, also when you linked your own identity to it). The signing key " +
 			"must own merchant_id. If the wallet is not ready, next_step names setup_rewards_wallet. The " +
