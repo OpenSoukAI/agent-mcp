@@ -386,14 +386,18 @@ func TestLive_SetupRewardsWallet(t *testing.T) {
 		t.Logf("%+v", out)
 		return out
 	}
+	checkAllowance := func(wallet common.Address, want string) {
+		t.Helper()
+		if got := read(usdc, usdcABI, "allowance", wallet, payout).(*big.Int).String(); got != want {
+			t.Fatalf("allowance(%s) = %s, want exactly %s", wallet, got, want)
+		}
+	}
 	check := func(wallet common.Address, allowance string) {
 		t.Helper()
 		if got := read(payout, rewardsPayoutABI, "rewardsWalletOf", id); got != wallet {
 			t.Fatalf("rewardsWalletOf = %s, want %s", got, wallet)
 		}
-		if got := read(usdc, usdcABI, "allowance", wallet, payout).(*big.Int).String(); got != allowance {
-			t.Fatalf("allowance(%s) = %s, want exactly %s", wallet, got, allowance)
-		}
+		checkAllowance(wallet, allowance)
 	}
 	// An earlier run leaves a wallet bound and allowances set.
 	resetAllowance := func(s Signer) {
@@ -404,7 +408,7 @@ func TestLive_SetupRewardsWallet(t *testing.T) {
 		}
 	}
 	resetAllowance(ownerKey)
-	if read(payout, rewardsPayoutABI, "rewardsWalletOf", id) != (common.Address{}) {
+	if none := (common.Address{}); read(payout, rewardsPayoutABI, "rewardsWalletOf", id) != none || read(payout, rewardsPayoutABI, "pendingRewardsWalletOf", id) != none {
 		clearABI := mustParseABI(`[{"type":"function","name":"clearRewardsWallet","stateMutability":"nonpayable","inputs":[{"name":"merchantId","type":"uint256"}],"outputs":[]}]`)
 		auth := transactOpts(t.Context(), ownerKey, big.NewInt(chainID))
 		if _, err := (merchantWrite{tool: "reset", abi: clearABI, method: "clearRewardsWallet"}).transact(t.Context(), client, payout, auth, id); err != nil {
@@ -413,15 +417,44 @@ func TestLive_SetupRewardsWallet(t *testing.T) {
 	}
 
 	owner := ownerKey.Address()
-	run(common.Address{}, "1234567", "sent sent sent")
-	check(owner, "1234567")
-	nonce, err := client.NonceAt(t.Context(), owner, nil)
-	if err != nil {
-		t.Fatal(err)
+	nonce := func(a common.Address) uint64 {
+		t.Helper()
+		n, err := client.NonceAt(t.Context(), a, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
 	}
+	refused := func(from, wallet common.Address, amount string, parts ...string) {
+		t.Helper()
+		before := nonce(from)
+		in := setupRewardsWalletInput{MerchantID: e.merchantID, ApproveUSDC: amount}
+		if wallet != (common.Address{}) {
+			in.Wallet = wallet.Hex()
+		}
+		_, out, err := handleSetupRewardsWallet(t.Context(), nil, in)
+		if err == nil {
+			t.Fatalf("want a refusal, got %+v", out)
+		}
+		for _, p := range parts {
+			if !strings.Contains(err.Error(), p) {
+				t.Fatalf("refusal %q misses %q", err, p)
+			}
+		}
+		if after := nonce(from); after != before {
+			t.Fatalf("the refused call sent %d transactions", after-before)
+		}
+		t.Logf("refused: %v", err)
+	}
+
+	refused(owner, common.Address{}, "1234567", "wallet was omitted", "call again with wallet "+owner.Hex())
+	checkAllowance(owner, "0")
+	run(owner, "1234567", "sent sent sent")
+	check(owner, "1234567")
+	before := nonce(owner)
 	run(common.Address{}, "1234567", "done done done")
-	if after, err := client.NonceAt(t.Context(), owner, nil); err != nil || after != nonce {
-		t.Fatalf("the second run sent %d transactions (%v)", after-nonce, err)
+	if after := nonce(owner); after != before {
+		t.Fatalf("the second run sent %d transactions", after-before)
 	}
 	check(owner, "1234567")
 
@@ -436,6 +469,13 @@ func TestLive_SetupRewardsWallet(t *testing.T) {
 	e.use(t, e.ownerKeyHex)
 	run(other, "7654321", "sent waiting waiting")
 	check(owner, "1234567")
+
+	// To the other key, this is a foreign merchant that proposed its wallet.
+	useFallbackSigner(t, otherKey)
+	refused(other, other, "7654321", "would pay that merchant's reviewers", owner.Hex())
+	refused(other, common.Address{}, "7654321", "would pay that merchant's reviewers")
+	check(owner, "1234567")
+	checkAllowance(other, "0")
 
 	e.use(t, e.otherKeyHex)
 	run(other, "7654321", "done sent sent")

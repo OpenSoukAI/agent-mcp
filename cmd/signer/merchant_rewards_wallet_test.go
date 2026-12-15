@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -55,6 +56,7 @@ type rewardsChain struct {
 	parUnset    bool   // the registry reverts AddressNotSet for every key
 	lagOn       string // estimates of this method still see the state before the last transaction
 	noReceiptOf string // transactions of this method are never reported as mined
+	dropOn      string // the connection breaks on this RPC method
 }
 
 func newRewardsChain(t *testing.T) *rewardsChain {
@@ -219,6 +221,9 @@ func (c *rewardsChain) serve(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad rpc", http.StatusBadRequest)
 		return
 	}
+	if req.Method == c.dropOn {
+		panic(http.ErrAbortHandler)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	reply := func(result any) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
@@ -322,10 +327,21 @@ func rewardsKey(t *testing.T, seed byte) (Signer, common.Address) {
 	return s, s.Address()
 }
 
+// useSigner configures s for merchant 4 itself; useFallbackSigner only as the fallback key.
 func useSigner(t *testing.T, s Signer) {
 	t.Helper()
+	useKeystore(t, &keystore{keys: map[string]Signer{"4": s}})
+}
+
+func useFallbackSigner(t *testing.T, s Signer) {
+	t.Helper()
+	useKeystore(t, &keystore{keys: map[string]Signer{}, fallback: s})
+}
+
+func useKeystore(t *testing.T, ks *keystore) {
+	t.Helper()
 	prev := signerKeys
-	signerKeys = &keystore{keys: map[string]Signer{"4": s}}
+	signerKeys = ks
 	t.Cleanup(func() { signerKeys = prev })
 }
 
@@ -342,17 +358,26 @@ func TestSetupRewardsWallet_States(t *testing.T) {
 
 	propose, accept, approve := "proposeRewardsWallet", "acceptRewardsWallet", "approve"
 	mustRun := "the rewards wallet " + wallet.Hex() + " must run setup_rewards_wallet with merchant_id 4, wallet " + wallet.Hex() +
-		" and approve_usdc " + rwN + "; a wallet without this tool calls "
+		" and approve_usdc " + rwN + ", and the operator of its signer must first list merchant 4 in AGENT_KEYS or AGENT_WALLETS, because a fallback key is refused;" +
+		" a wallet without this tool calls "
 	callAccept := "acceptRewardsWallet(4) on " + rwPayout.Hex()
 	callApprove := "approve(" + rwPayout.Hex() + ", " + rwN + ") on USDC " + rwUSDC.Hex()
 	send := func(missing string, to common.Address) string {
-		return "send at least " + missing + " USDC base units to the rewards wallet " + to.Hex() +
-			" on this chain, then run pay_past_commission with dry_run true"
+		return "send at least " + missing + " USDC base units to the rewards wallet " + to.Hex() + " on this chain, then "
 	}
+	thenRun := "run pay_past_commission with dry_run true"
+	ownerRuns := "the owner " + owner.Hex() + ", not this signer, must run pay_past_commission with dry_run true"
+	omitted := func(w common.Address) []string {
+		return []string{"wallet was omitted, so nothing was sent: this signer's own wallet is " + w.Hex() + " and the owner of merchant 4 is " + owner.Hex() +
+			". Show the user this wallet and approve_usdc " + rwN + "; only if they agree, call again with wallet " + w.Hex()}
+	}
+	foreign := []string{"nothing was sent", wallet.Hex(), "the owner is " + owner.Hex(), "would pay that merchant's reviewers",
+		"the operator of this signer, not the agent, must list merchant 4 in AGENT_KEYS or AGENT_WALLETS"}
 
 	cases := []struct {
 		name     string
 		key      Signer
+		fallback bool // the key is configured only as the fallback
 		wallet   string
 		setup    func(c *rewardsChain)
 		sent     []string
@@ -360,44 +385,68 @@ func TestSetupRewardsWallet_States(t *testing.T) {
 		next     string
 		refusal  []string // parts of the error; nothing may be sent
 	}{
-		{name: "own wallet, nothing set up", key: ownerKey,
-			sent: []string{propose, accept, approve}, statuses: "sent sent sent", next: send(rwN, owner)},
+		{name: "own wallet named, nothing set up", key: ownerKey, wallet: owner.Hex(),
+			sent: []string{propose, accept, approve}, statuses: "sent sent sent", next: send(rwN, owner) + thenRun},
+		{name: "own wallet named, the owner's key is the fallback", key: ownerKey, fallback: true, wallet: owner.Hex(),
+			sent: []string{propose, accept, approve}, statuses: "sent sent sent", next: send(rwN, owner) + thenRun},
+		{name: "omitted wallet, nothing set up", key: ownerKey, refusal: omitted(owner)},
+		{name: "omitted wallet, own wallet pending", key: ownerKey,
+			setup: func(c *rewardsChain) { c.propose("4", owner) }, refusal: omitted(owner)},
+		{name: "omitted wallet, only the approval missing", key: ownerKey,
+			setup: func(c *rewardsChain) { c.bind("4", owner) }, refusal: omitted(owner)},
+		{name: "omitted wallet, pending wallet's own key", key: walletKey,
+			setup: func(c *rewardsChain) { c.propose("4", wallet) }, refusal: omitted(wallet)},
+		{name: "omitted wallet, nothing left to send", key: ownerKey,
+			setup: func(c *rewardsChain) {
+				c.bind("4", owner)
+				c.allowance[owner], c.balance[owner] = big.NewInt(5000000), big.NewInt(5000000)
+			},
+			statuses: "done done done", next: rwReady},
 		{name: "omitted wallet, another wallet bound", key: ownerKey,
-			setup:   func(c *rewardsChain) { c.bind("4", third) },
-			refusal: []string{third.Hex(), "pass wallet", "nothing was sent"}},
+			setup: func(c *rewardsChain) { c.bind("4", third) },
+			refusal: []string{"wallet " + third.Hex() + " is the rewards wallet of merchant 4, and this signer's wallet is " + owner.Hex() +
+				"; nothing was sent. Ask the user which wallet to use and pass it as wallet. Only the owner " + owner.Hex() +
+				" can propose another wallet, and " + third.Hex() + " stays the rewards wallet until that one accepts or " + third.Hex() + " is cleared"}},
+		{name: "omitted wallet, one other wallet bound and another pending", key: ownerKey,
+			setup:   func(c *rewardsChain) { c.bind("4", third); c.propose("4", wallet) },
+			refusal: []string{third.Hex() + " stays the rewards wallet", "the proposal for " + wallet.Hex() + " stays open"}},
 		{name: "omitted wallet, another wallet bound and own wallet pending", key: ownerKey,
 			setup:   func(c *rewardsChain) { c.bind("4", third); c.propose("4", owner) },
-			refusal: []string{third.Hex(), "pass wallet"}},
+			refusal: []string{third.Hex(), "pass it as wallet"}},
 		{name: "omitted wallet, another wallet pending", key: ownerKey,
-			setup:   func(c *rewardsChain) { c.propose("4", third) },
-			refusal: []string{third.Hex(), "pending", "pass wallet", "nothing was sent"}},
+			setup: func(c *rewardsChain) { c.propose("4", third) },
+			refusal: []string{"wallet " + third.Hex() + " is proposed as the rewards wallet of merchant 4, and this signer's wallet is " + owner.Hex() +
+				"; nothing was sent. Ask the user which wallet to use and pass it as wallet. Only the owner " + owner.Hex() +
+				" can propose another wallet, and the proposal for " + third.Hex() + " stays open until " + third.Hex() + " accepts it or the owner replaces or clears it"}},
 		{name: "omitted wallet, own wallet bound and another wallet pending", key: ownerKey,
 			setup:   func(c *rewardsChain) { c.bind("4", owner); c.propose("4", third) },
-			refusal: []string{third.Hex(), "pending", "pass wallet"}},
-		{name: "omitted wallet, own wallet pending", key: ownerKey,
-			setup: func(c *rewardsChain) { c.propose("4", owner) },
-			sent:  []string{accept, approve}, statuses: "done sent sent", next: send(rwN, owner)},
-		{name: "a former owner's proposal counts as absent", key: ownerKey,
+			refusal: []string{third.Hex(), "stays open", "pass it as wallet"}},
+		{name: "a former owner's proposal counts as absent", key: ownerKey, wallet: owner.Hex(),
 			setup: func(c *rewardsChain) { c.pending["4"], c.proposer["4"] = third, third },
-			sent:  []string{propose, accept, approve}, statuses: "sent sent sent", next: send(rwN, owner)},
+			sent:  []string{propose, accept, approve}, statuses: "sent sent sent", next: send(rwN, owner) + thenRun},
 		{name: "named wallet replaces the bound one", key: ownerKey, wallet: owner.Hex(),
 			setup: func(c *rewardsChain) { c.bind("4", third) },
-			sent:  []string{propose, accept, approve}, statuses: "sent sent sent", next: send(rwN, owner)},
-		{name: "wallet bound, allowance too low", key: walletKey,
+			sent:  []string{propose, accept, approve}, statuses: "sent sent sent", next: send(rwN, owner) + thenRun},
+		{name: "wallet bound, allowance too low", key: walletKey, wallet: wallet.Hex(),
 			setup: func(c *rewardsChain) {
 				c.bind("4", wallet)
 				c.allowance[wallet], c.balance[wallet] = big.NewInt(4999999), big.NewInt(5000000)
 			},
-			sent: []string{approve}, statuses: "done done sent", next: rwReady},
+			sent: []string{approve}, statuses: "done done sent",
+			next: "the rewards wallet is ready: " + ownerRuns + ", show the user the preview, and confirm only if they agree"},
 		{name: "wallet bound, allowance above the amount", key: walletKey,
 			setup: func(c *rewardsChain) {
 				c.bind("4", wallet)
 				c.allowance[wallet], c.balance[wallet] = big.NewInt(9000000), big.NewInt(4999999)
 			},
-			statuses: "done done done", next: send("1", wallet)},
-		{name: "own wallet bound to another merchant", key: ownerKey,
+			statuses: "done done done",
+			next:     send("1", wallet) + ownerRuns + "; the payout contract may take 9000000 USDC base units from the wallet, more than approve_usdc"},
+		{name: "own wallet bound to another merchant", key: ownerKey, wallet: owner.Hex(),
 			setup:   func(c *rewardsChain) { c.bind("7", owner) },
 			refusal: []string{owner.Hex(), "merchant 7", "one merchant", "nothing was sent"}},
+		{name: "omitted wallet, own wallet bound to another merchant", key: ownerKey,
+			setup:   func(c *rewardsChain) { c.bind("7", owner) },
+			refusal: []string{owner.Hex(), "merchant 7", "one merchant"}},
 		{name: "named wallet bound to another merchant", key: ownerKey, wallet: wallet.Hex(),
 			setup:   func(c *rewardsChain) { c.bind("7", wallet) },
 			refusal: []string{wallet.Hex(), "merchant 7", "one merchant"}},
@@ -406,15 +455,18 @@ func TestSetupRewardsWallet_States(t *testing.T) {
 			refusal: []string{wallet.Hex(), "merchant 7", "one merchant"}},
 		{name: "owner names another wallet", key: ownerKey, wallet: wallet.Hex(),
 			sent: []string{propose}, statuses: "sent waiting waiting", next: mustRun + callAccept + " and " + callApprove},
+		{name: "owner's fallback key names another wallet", key: ownerKey, fallback: true, wallet: wallet.Hex(),
+			sent: []string{propose}, statuses: "sent waiting waiting", next: mustRun + callAccept + " and " + callApprove},
 		{name: "owner names another wallet that is pending", key: ownerKey, wallet: wallet.Hex(),
 			setup:    func(c *rewardsChain) { c.propose("4", wallet) },
 			statuses: "done waiting waiting", next: mustRun + callAccept + " and " + callApprove},
 		{name: "owner replaces the pending wallet", key: ownerKey, wallet: wallet.Hex(),
 			setup: func(c *rewardsChain) { c.propose("4", third) },
 			sent:  []string{propose}, statuses: "sent waiting waiting", next: mustRun + callAccept + " and " + callApprove},
-		{name: "owner, other wallet approved but not bound", key: ownerKey, wallet: wallet.Hex(),
-			setup: func(c *rewardsChain) { c.allowance[wallet] = big.NewInt(5000000) },
-			sent:  []string{propose}, statuses: "sent waiting done", next: mustRun + callAccept},
+		{name: "owner, other wallet approved more but not bound", key: ownerKey, wallet: wallet.Hex(),
+			setup: func(c *rewardsChain) { c.allowance[wallet] = big.NewInt(5000001) },
+			sent:  []string{propose}, statuses: "sent waiting done",
+			next: mustRun + callAccept + "; the payout contract may take 5000001 USDC base units from the wallet, more than approve_usdc"},
 		{name: "owner, other wallet bound but not approved", key: ownerKey, wallet: wallet.Hex(),
 			setup:    func(c *rewardsChain) { c.bind("4", wallet) },
 			statuses: "done done waiting", next: mustRun + callApprove},
@@ -426,10 +478,26 @@ func TestSetupRewardsWallet_States(t *testing.T) {
 			statuses: "done done done", next: rwReady},
 		{name: "pending wallet's own key", key: walletKey, wallet: wallet.Hex(),
 			setup: func(c *rewardsChain) { c.propose("4", wallet); c.bind("4", third) },
-			sent:  []string{accept, approve}, statuses: "done sent sent", next: send(rwN, wallet)},
-		{name: "pending wallet's own key, wallet omitted", key: walletKey,
-			setup: func(c *rewardsChain) { c.propose("4", wallet) },
-			sent:  []string{accept, approve}, statuses: "done sent sent", next: send(rwN, wallet)},
+			sent:  []string{accept, approve}, statuses: "done sent sent", next: send(rwN, wallet) + ownerRuns},
+		{name: "foreign merchant proposed the fallback key's wallet", key: walletKey, fallback: true, wallet: wallet.Hex(),
+			setup: func(c *rewardsChain) { c.propose("4", wallet) }, refusal: foreign},
+		{name: "foreign merchant proposed the fallback key's wallet, wallet omitted", key: walletKey, fallback: true,
+			setup: func(c *rewardsChain) { c.propose("4", wallet) }, refusal: foreign},
+		{name: "foreign merchant with another wallet bound proposed the fallback key's wallet, wallet omitted", key: walletKey, fallback: true,
+			setup: func(c *rewardsChain) { c.bind("4", third); c.propose("4", wallet) }, refusal: foreign},
+		{name: "foreign merchant with another wallet pending, wallet omitted", key: walletKey, fallback: true,
+			setup: func(c *rewardsChain) { c.propose("4", third) }, refusal: foreign},
+		{name: "foreign merchant, fallback key's wallet bound but not approved", key: walletKey, fallback: true, wallet: wallet.Hex(),
+			setup: func(c *rewardsChain) { c.bind("4", wallet) }, refusal: foreign},
+		{name: "foreign merchant, fallback key's wallet approved but not bound", key: walletKey, fallback: true, wallet: wallet.Hex(),
+			setup: func(c *rewardsChain) { c.propose("4", wallet); c.allowance[wallet] = big.NewInt(5000000) }, refusal: foreign},
+		{name: "foreign merchant, fallback key's wallet not proposed", key: walletKey, fallback: true, refusal: foreign},
+		{name: "wallet's fallback key, nothing left to send", key: walletKey, fallback: true, wallet: wallet.Hex(),
+			setup: func(c *rewardsChain) {
+				c.bind("4", wallet)
+				c.allowance[wallet], c.balance[wallet] = big.NewInt(5000000), big.NewInt(5000000)
+			},
+			statuses: "done done done", next: "the rewards wallet is ready: " + ownerRuns + ", show the user the preview, and confirm only if they agree"},
 		{name: "wallet's key before the owner proposed", key: walletKey,
 			refusal: []string{"the owner of merchant 4", owner.Hex(), "must run this tool first with wallet " + wallet.Hex(), "nothing was sent"}},
 		{name: "wallet's key while another wallet is pending", key: walletKey, wallet: wallet.Hex(),
@@ -449,7 +517,9 @@ func TestSetupRewardsWallet_States(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(c)
 			}
-			useSigner(t, tc.key)
+			if useSigner(t, tc.key); tc.fallback {
+				useFallbackSigner(t, tc.key)
+			}
 
 			_, out, err := handleSetupRewardsWallet(t.Context(), nil, setupRewardsWalletInput{MerchantID: "4", ApproveUSDC: rwN, Wallet: tc.wallet})
 			if got := c.methods(); !slices.Equal(got, tc.sent) {
@@ -463,6 +533,9 @@ func TestSetupRewardsWallet_States(t *testing.T) {
 					if !strings.Contains(err.Error(), part) {
 						t.Errorf("refusal %q misses %q", err, part)
 					}
+				}
+				if tc.fallback && strings.Contains(err.Error(), "call again") {
+					t.Errorf("refusal %q tells the agent to go on", err)
 				}
 				return
 			}
@@ -496,6 +569,9 @@ func TestSetupRewardsWallet_States(t *testing.T) {
 			if out.Wallet != want.Hex() || out.BalanceUSDC != bigOrZero(c.balance[want]).String() {
 				t.Errorf("wallet %s with balance %s, want %s with %s", out.Wallet, out.BalanceUSDC, want, bigOrZero(c.balance[want]))
 			}
+			if got := bigOrZero(c.allowance[want]).String(); out.AllowanceUSDC != got {
+				t.Errorf("allowance_usdc %s, on-chain it is %s", out.AllowanceUSDC, got)
+			}
 		})
 	}
 }
@@ -505,7 +581,7 @@ func TestSetupRewardsWallet_RunTwiceSendsNothing(t *testing.T) {
 	key, owner := rewardsKey(t, 1)
 	c.owner["4"] = owner
 	useSigner(t, key)
-	in := setupRewardsWalletInput{MerchantID: "4", ApproveUSDC: rwN}
+	in := setupRewardsWalletInput{MerchantID: "4", ApproveUSDC: rwN, Wallet: owner.Hex()}
 	if _, _, err := handleSetupRewardsWallet(t.Context(), nil, in); err != nil {
 		t.Fatal(err)
 	}
@@ -532,7 +608,7 @@ func TestSetupRewardsWallet_ApprovesExactAmount(t *testing.T) {
 		key, owner := rewardsKey(t, 1)
 		c.owner["4"] = owner
 		useSigner(t, key)
-		if _, _, err := handleSetupRewardsWallet(t.Context(), nil, setupRewardsWalletInput{MerchantID: "4", ApproveUSDC: amount}); err != nil {
+		if _, _, err := handleSetupRewardsWallet(t.Context(), nil, setupRewardsWalletInput{MerchantID: "4", ApproveUSDC: amount, Wallet: owner.Hex()}); err != nil {
 			t.Fatal(err)
 		}
 		last := c.sent[len(c.sent)-1]
@@ -629,7 +705,7 @@ func TestSetupRewardsWallet_LaggingNodeAfterPropose(t *testing.T) {
 	key, owner := rewardsKey(t, 1)
 	c.owner["4"], c.lagOn = owner, "acceptRewardsWallet"
 	useSigner(t, key)
-	in := setupRewardsWalletInput{MerchantID: "4", ApproveUSDC: rwN}
+	in := setupRewardsWalletInput{MerchantID: "4", ApproveUSDC: rwN, Wallet: owner.Hex()}
 	_, _, err := handleSetupRewardsWallet(t.Context(), nil, in)
 	if got := c.methods(); !slices.Equal(got, []string{"proposeRewardsWallet"}) {
 		t.Fatalf("sent %v, want only the proposal", got)
@@ -661,7 +737,7 @@ func TestSetupRewardsWallet_NamesAnUnconfirmedTransaction(t *testing.T) {
 	useSigner(t, key)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	_, _, err := handleSetupRewardsWallet(ctx, nil, setupRewardsWalletInput{MerchantID: "4", ApproveUSDC: rwN})
+	_, _, err := handleSetupRewardsWallet(ctx, nil, setupRewardsWalletInput{MerchantID: "4", ApproveUSDC: rwN, Wallet: owner.Hex()})
 	if got := c.methods(); !slices.Equal(got, []string{"proposeRewardsWallet", "acceptRewardsWallet"}) {
 		t.Fatalf("sent %v", got)
 	}
@@ -672,6 +748,31 @@ func TestSetupRewardsWallet_NamesAnUnconfirmedTransaction(t *testing.T) {
 		if !strings.Contains(err.Error(), part) {
 			t.Errorf("error %q misses %q", err, part)
 		}
+	}
+}
+
+// BASE_RPC_URL often carries an API key, and a tool error goes to the agent.
+func TestSetupRewardsWallet_ErrorsHideTheRPCURL(t *testing.T) {
+	key, owner := rewardsKey(t, 1)
+	for name, tc := range map[string]struct{ dropOn, url string }{
+		"dial": {url: "http://[::1/v2/SECRETKEY123"},
+		"read": {dropOn: "eth_call"},
+		"send": {dropOn: "eth_sendRawTransaction"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newRewardsChain(t)
+			c.owner["4"], c.dropOn = owner, tc.dropOn
+			useSigner(t, key)
+			url := tc.url
+			if url == "" {
+				url = os.Getenv("BASE_RPC_URL") + "/v2/SECRETKEY123"
+			}
+			t.Setenv("BASE_RPC_URL", url)
+			_, _, err := handleSetupRewardsWallet(t.Context(), nil, setupRewardsWalletInput{MerchantID: "4", ApproveUSDC: rwN, Wallet: owner.Hex()})
+			if err == nil || strings.Contains(err.Error(), "SECRETKEY123") || !strings.Contains(err.Error(), rpcURLMask) {
+				t.Fatalf("err = %v, want the RPC URL replaced by %s", err, rpcURLMask)
+			}
+		})
 	}
 }
 

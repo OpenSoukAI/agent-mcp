@@ -52,6 +52,7 @@ func TestPrivySetup(t *testing.T) {
 		in.Addrs[k] = "0x00000000000000000000000000000000000000a1"
 	}
 	in.ChainID, in.USDC, in.MaxValue, in.AgentIDs = "84532", "0x00000000000000000000000000000000000000b1", "5000000", []string{"12"}
+	in.RewardsMerchantIDs = []string{"4"}
 	policy, _ := renderPolicy("privy", in)
 	template, _ := renderPolicy("privy", templatePolicyInputs())
 	templateFile := t.TempDir() + "/template.json"

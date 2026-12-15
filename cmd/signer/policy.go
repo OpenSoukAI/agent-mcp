@@ -87,6 +87,8 @@ type policyInputs struct {
 	TurnkeyUserID string
 	Wallet        string   // Turnkey: the wallet account address every ALLOW is scoped to
 	AgentIDs      []string // decimal; the only agents AgentWalletSet may name. None: no AgentWalletSet
+	// decimal; Privy: the only merchants whose rewards wallet this wallet may be. None: no rewards rules
+	RewardsMerchantIDs []string
 }
 
 func templatePolicyInputs() policyInputs {
@@ -94,7 +96,7 @@ func templatePolicyInputs() policyInputs {
 	for _, k := range []protocolKey{keyReviewRegistry, keyEscrow, keyMerchantRegistry, keyProductRegistry, keySplitRouter, keyAgentRegistry, keyRewardsPayout} {
 		addrs[k] = "<" + string(k) + ">"
 	}
-	return policyInputs{ChainID: "<CHAIN_ID>", Addrs: addrs, USDC: "<USDC>", MaxValue: "<MAX_PAYMENT>", TurnkeyUserID: "<TURNKEY_SIGNER_USER_ID>", Wallet: "<WALLET>", AgentIDs: []string{"<AGENT_ID>"}}
+	return policyInputs{ChainID: "<CHAIN_ID>", Addrs: addrs, USDC: "<USDC>", MaxValue: "<MAX_PAYMENT>", TurnkeyUserID: "<TURNKEY_SIGNER_USER_ID>", Wallet: "<WALLET>", AgentIDs: []string{"<AGENT_ID>"}, RewardsMerchantIDs: []string{"<REWARDS_MERCHANT_ID>"}}
 }
 
 const zero32 = "0x0000000000000000000000000000000000000000000000000000000000000000"
@@ -290,9 +292,11 @@ func privyPolicyDoc(in policyInputs) map[string]any {
 			allowTx(string(k)+"."+m, in.Addrs[k], txABIs[k], m)
 		}
 	}
-	if payout, ok := in.Addrs[keyRewardsPayout]; ok {
-		for _, m := range rewardsPayoutMethods {
-			allowTx(string(keyRewardsPayout)+"."+m, payout, &rewardsPayoutABI, m)
+	if payout, ok := in.Addrs[keyRewardsPayout]; ok && len(in.RewardsMerchantIDs) > 0 {
+		for _, id := range in.RewardsMerchantIDs {
+			for _, m := range rewardsPayoutMethods {
+				allowTx(string(keyRewardsPayout)+"."+m+" for merchant "+id, payout, &rewardsPayoutABI, m, calldataCond(&rewardsPayoutABI, m, m+".merchantId", id))
+			}
 		}
 		allowTx("USDC.approve to "+string(keyRewardsPayout), in.USDC, &usdcABI, "approve", calldataCond(&usdcABI, "approve", "approve.spender", payout))
 	}
@@ -408,6 +412,22 @@ func renderPolicy(provider string, in policyInputs) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// decimalIDs parses a comma-separated list of non-negative decimal ids.
+func decimalIDs(list string) ([]string, error) {
+	var ids []string
+	for _, id := range strings.Split(list, ",") {
+		if id = strings.TrimSpace(id); id == "" {
+			continue
+		}
+		n, ok := new(big.Int).SetString(id, 10)
+		if !ok || n.Sign() < 0 {
+			return nil, fmt.Errorf("%q is not a decimal id", id)
+		}
+		ids = append(ids, n.String())
+	}
+	return ids, nil
+}
+
 // runPolicyCLI is `opensouk-signer policy`: print a provider policy for this signer's chain, with
 // the contract addresses resolved the way the tools resolve them.
 func runPolicyCLI(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -420,6 +440,7 @@ func runPolicyCLI(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	tkUser := fs.String("turnkey-user-id", "", "Turnkey user id of the signer's API user (turnkey only)")
 	wallet := fs.String("wallet", "", "Turnkey wallet account address the policies are scoped to (turnkey only)")
 	agentIDs := fs.String("agent-id", "", "comma-separated agent ids this wallet may be bound to with sign_agent_wallet_set")
+	rewardsIDs := fs.String("rewards-merchant-id", "", "comma-separated merchant ids whose rewards wallet this wallet may be with setup_rewards_wallet (privy only)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -431,14 +452,26 @@ func runPolicyCLI(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		return fail("--provider must be turnkey, privy, or cdp")
 	}
 	in := templatePolicyInputs()
+	if *rewardsIDs != "" && *provider != "privy" {
+		fmt.Fprintf(stderr, "opensouk-signer policy: --rewards-merchant-id has no effect for %s: setup_rewards_wallet is not available there\n", *provider)
+	}
 	if !*template {
+		var err error
+		if in.RewardsMerchantIDs = nil; *provider == "privy" {
+			if in.RewardsMerchantIDs, err = decimalIDs(*rewardsIDs); err != nil {
+				return fail("--rewards-merchant-id %v", err)
+			}
+			if len(in.RewardsMerchantIDs) == 0 {
+				fmt.Fprintln(stderr, "opensouk-signer policy: no --rewards-merchant-id, so the policy lets this wallet be no merchant's rewards wallet and setup_rewards_wallet will be refused")
+			}
+		}
 		chainID, err := configuredChainID()
 		if err != nil {
 			return fail("%v", err)
 		}
 		in.ChainID = strconv.FormatInt(chainID, 10)
 		for k := range in.Addrs {
-			if k == keyRewardsPayout && *provider != "privy" {
+			if k == keyRewardsPayout && len(in.RewardsMerchantIDs) == 0 {
 				delete(in.Addrs, k)
 				continue
 			}
@@ -481,16 +514,9 @@ func runPolicyCLI(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		}
 	}
 	if !*template {
-		in.AgentIDs = nil
-		for _, id := range strings.Split(*agentIDs, ",") {
-			if id = strings.TrimSpace(id); id == "" {
-				continue
-			}
-			n, ok := new(big.Int).SetString(id, 10)
-			if !ok || n.Sign() < 0 {
-				return fail("--agent-id %q is not a decimal agent id", id)
-			}
-			in.AgentIDs = append(in.AgentIDs, n.String())
+		var err error
+		if in.AgentIDs, err = decimalIDs(*agentIDs); err != nil {
+			return fail("--agent-id %v", err)
 		}
 		if len(in.AgentIDs) == 0 {
 			fmt.Fprintln(stderr, "opensouk-signer policy: no --agent-id, so the policy allows no AgentWalletSet and sign_agent_wallet_set will be refused")

@@ -1299,10 +1299,34 @@
           "field_source": "ethereum_calldata",
           "operator": "eq",
           "value": "proposeRewardsWallet"
+        },
+        {
+          "abi": [
+            {
+              "inputs": [
+                {
+                  "name": "merchantId",
+                  "type": "uint256"
+                },
+                {
+                  "name": "wallet",
+                  "type": "address"
+                }
+              ],
+              "name": "proposeRewardsWallet",
+              "outputs": [],
+              "stateMutability": "nonpayable",
+              "type": "function"
+            }
+          ],
+          "field": "proposeRewardsWallet.merchantId",
+          "field_source": "ethereum_calldata",
+          "operator": "eq",
+          "value": "<REWARDS_MERCHANT_ID>"
         }
       ],
       "method": "eth_signTransaction",
-      "name": "allow MERCHANT_REWARDS_PAYOUT.proposeRewardsWallet"
+      "name": "allow MERCHANT_REWARDS_PAYOUT.proposeRewardsWallet for merchant <REWARDS_MERCHANT_ID>"
     },
     {
       "action": "ALLOW",
@@ -1344,10 +1368,30 @@
           "field_source": "ethereum_calldata",
           "operator": "eq",
           "value": "acceptRewardsWallet"
+        },
+        {
+          "abi": [
+            {
+              "inputs": [
+                {
+                  "name": "merchantId",
+                  "type": "uint256"
+                }
+              ],
+              "name": "acceptRewardsWallet",
+              "outputs": [],
+              "stateMutability": "nonpayable",
+              "type": "function"
+            }
+          ],
+          "field": "acceptRewardsWallet.merchantId",
+          "field_source": "ethereum_calldata",
+          "operator": "eq",
+          "value": "<REWARDS_MERCHANT_ID>"
         }
       ],
       "method": "eth_signTransaction",
-      "name": "allow MERCHANT_REWARDS_PAYOUT.acceptRewardsWallet"
+      "name": "allow MERCHANT_REWARDS_PAYOUT.acceptRewardsWallet for merchant <REWARDS_MERCHANT_ID>"
     },
     {
       "action": "ALLOW",

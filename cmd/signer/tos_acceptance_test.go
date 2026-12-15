@@ -245,7 +245,7 @@ func TestSignTos_NotOwnerAdvice(t *testing.T) {
 	}
 }
 
-// Provider backends: Turnkey and CDP cannot sign the backend request, and Privy's policy v2 does
+// Provider backends: Turnkey and CDP cannot sign the backend request, and Privy's policy does
 // not allow TosAcceptance. Each must refuse before signing anything.
 func TestSignTos_ProviderBackendsRefuse(t *testing.T) {
 	b := &tosBackend{current: tosCurrentJSON}

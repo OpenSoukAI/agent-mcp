@@ -14,7 +14,8 @@ Version 1 (`*.v1.json`) lacks `AgentWalletSet`, so a wallet on it cannot be boun
 
 Version 3 is needed only by a Privy wallet that uses `setup_rewards_wallet`; every other wallet can
 stay on v2 (on Turnkey and CDP, v3 differs only in the version text). Its new `approve` rule allows
-any amount of USDC, but only to the MerchantRewardsPayout contract.
+any amount of USDC, but only to the MerchantRewardsPayout contract. `MAX_PAYMENT_PER_TX` and
+`MERCHANT_ALLOWLIST` limit purchases, not this approval.
 
 All three allow exactly:
 
@@ -28,10 +29,12 @@ All three allow exactly:
   payment ceiling;
 - transactions with no ETH value, each only to one function a signer tool calls on the
   ReviewRegistry, CommissionEscrow, MerchantRegistry or ProductRegistry (ten in all);
-- on Privy, three more transactions with no ETH value, for `setup_rewards_wallet`:
-  `proposeRewardsWallet` and `acceptRewardsWallet` on MerchantRewardsPayout, and `approve` on USDC
-  with that contract as the spender. On a chain whose registry has no MerchantRewardsPayout yet, the
-  command leaves these out and says so;
+- on Privy, transactions with no ETH value for `setup_rewards_wallet`: `proposeRewardsWallet` and
+  `acceptRewardsWallet` on MerchantRewardsPayout, only for the merchant ids given with
+  `--rewards-merchant-id`, and `approve` on USDC with that contract as the spender. Any merchant can
+  propose any wallet, and a merchant's rewards are paid from the wallet bound to it, so the policy
+  names the merchants this wallet may pay for. Without `--rewards-merchant-id`, or on a chain whose
+  registry has no MerchantRewardsPayout yet, the command leaves these rules out and says so;
 - on Privy, `personal_sign` of binary messages, which the merchant REST tools authenticate with
   (a 32-byte hash). Text, such as a sign-in message for another site, is denied: Privy evaluates
   message conditions only on valid UTF-8, so a DENY on any text leaves binary messages. The
@@ -69,7 +72,8 @@ CHAIN_ID=84532 BASE_RPC_URL=… opensouk-signer policy --provider cdp \
 ```
 
 `--max-payment` defaults to `MAX_PAYMENT_PER_TX`. One of them is required. `--agent-id` takes a
-comma-separated list.
+comma-separated list. So does `--rewards-merchant-id`, which only Privy uses: add it when this wallet
+runs `setup_rewards_wallet`.
 
 ## Apply it
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -38,8 +39,8 @@ var usdcABI = mustParseABI(`[
 
 type setupRewardsWalletInput struct {
 	MerchantID  string `json:"merchant_id" jsonschema:"the claimed listing's merchant id, a decimal string"`
-	ApproveUSDC string `json:"approve_usdc" jsonschema:"the most USDC the payout contract may take from the wallet, in base units as a decimal string (1000000 = 1 USDC); use needed_usdc from pay_past_commission's preview"`
-	Wallet      string `json:"wallet,omitempty" jsonschema:"0x address of the rewards wallet; omitted = this signer's own wallet. Required to replace a wallet that is bound or pending"`
+	ApproveUSDC string `json:"approve_usdc" jsonschema:"USDC the payout contract must be allowed to take from the wallet, in base units as a decimal string (1000000 = 1 USDC); use needed_usdc from pay_past_commission's preview. An approval that is already higher stays as it is: see allowance_usdc"`
+	Wallet      string `json:"wallet,omitempty" jsonschema:"0x address of the rewards wallet the user chose. Omit it to learn this signer's own wallet: nothing is sent"`
 }
 
 type rewardsStep struct {
@@ -49,10 +50,11 @@ type rewardsStep struct {
 }
 
 type setupRewardsWalletOutput struct {
-	Wallet      string        `json:"wallet"`
-	Steps       []rewardsStep `json:"steps"`
-	BalanceUSDC string        `json:"balance_usdc"`
-	NextStep    string        `json:"next_step"`
+	Wallet        string        `json:"wallet"`
+	Steps         []rewardsStep `json:"steps"`
+	BalanceUSDC   string        `json:"balance_usdc"`
+	AllowanceUSDC string        `json:"allowance_usdc" jsonschema:"USDC base units the payout contract may now take from the wallet"`
+	NextStep      string        `json:"next_step"`
 }
 
 const (
@@ -61,9 +63,13 @@ const (
 	rewardsWaiting = "waiting"
 
 	rewardsNotAvailable = "commission on past purchases is not available yet on this chain"
-	rewardsNextReady    = "the rewards wallet is ready: run pay_past_commission with dry_run true, show the user the preview, and confirm only if they agree"
-	rewardsNextFund     = "send at least %s USDC base units to the rewards wallet %s on this chain, then run pay_past_commission with dry_run true"
-	rewardsNextWallet   = "the rewards wallet %[1]s must run setup_rewards_wallet with merchant_id %[2]s, wallet %[1]s and approve_usdc %[3]s; a wallet without this tool calls %[4]s"
+	rewardsNextReady    = "the rewards wallet is ready: %s pay_past_commission with dry_run true, show the user the preview, and confirm only if they agree"
+	rewardsNextFund     = "send at least %s USDC base units to the rewards wallet %s on this chain, then %s pay_past_commission with dry_run true"
+	rewardsNextWallet   = "the rewards wallet %[1]s must run setup_rewards_wallet with merchant_id %[2]s, wallet %[1]s and approve_usdc %[3]s, " +
+		"and the operator of its signer must first list merchant %[2]s in AGENT_KEYS or AGENT_WALLETS, because a fallback key is refused; a wallet without this tool calls %[4]s"
+	rewardsNextMore = "; the payout contract may take %s USDC base units from the wallet, more than approve_usdc"
+	rewardsOmitted  = "wallet was omitted, so nothing was sent: this signer's own wallet is %[1]s and the owner of merchant %[2]s is %[3]s. " +
+		"Show the user this wallet and approve_usdc %[4]s; only if they agree, call again with wallet %[1]s"
 )
 
 var rewardsReverts = newRevertTable(map[string]string{
@@ -78,9 +84,12 @@ func handleSetupRewardsWallet(
 	_ *sdkmcp.CallToolRequest,
 	in setupRewardsWalletInput,
 ) (*sdkmcp.CallToolResult, setupRewardsWalletOutput, error) {
-	fail := func(err error) (*sdkmcp.CallToolResult, setupRewardsWalletOutput, error) {
-		return nil, setupRewardsWalletOutput{}, err
-	}
+	out, err := setupRewardsWallet(ctx, in)
+	return nil, out, redactRPCErr(err)
+}
+
+func setupRewardsWallet(ctx context.Context, in setupRewardsWalletInput) (setupRewardsWalletOutput, error) {
+	fail := func(err error) (setupRewardsWalletOutput, error) { return setupRewardsWalletOutput{}, err }
 	id, err := parseMerchantID(in.MerchantID)
 	if err != nil {
 		return fail(err)
@@ -125,9 +134,13 @@ func handleSetupRewardsWallet(
 	if err != nil {
 		return fail(err)
 	}
-	steps, err := planRewardsSteps(st, id, amount)
+	_, exactErr := signerKeys.ExactKeyFor(id.String())
+	steps, err := planRewardsSteps(st, id, amount, exactErr == nil)
 	if err != nil {
 		return fail(err)
+	}
+	if st.omitted && slices.ContainsFunc(steps, func(s rewardsStep) bool { return s.Status == rewardsSent }) {
+		return fail(fmt.Errorf(rewardsOmitted, st.wallet.Hex(), id, st.owner.Hex(), amount))
 	}
 
 	auth := transactOpts(ctx, key, big.NewInt(chainID))
@@ -146,7 +159,7 @@ func handleSetupRewardsWallet(
 		}
 		tx.write.tool = "setup_rewards_wallet " + steps[i].Step
 		tx.write.reverts = rewardsReverts
-		tx.write.advice = "check: does " + st.from.Hex() + " have ETH for gas on this chain? A Privy wallet also needs signer policy v3"
+		tx.write.advice = "check: does " + st.from.Hex() + " have ETH for gas on this chain? A Privy wallet also needs signer policy v3 made with --rewards-merchant-id " + id.String()
 		hash, err := tx.write.transact(ctx, client, tx.to, auth, tx.args...)
 		if err != nil {
 			return fail(rewardsStepError(steps[:i], err))
@@ -154,11 +167,15 @@ func handleSetupRewardsWallet(
 		steps[i].TxHash = hash
 	}
 
-	return nil, setupRewardsWalletOutput{
-		Wallet:      st.wallet.Hex(),
-		Steps:       steps,
-		BalanceUSDC: st.balance.String(),
-		NextStep:    rewardsNextStep(st, steps, id, amount, payout),
+	if steps[2].Status == rewardsSent {
+		st.allowance = amount
+	}
+	return setupRewardsWalletOutput{
+		Wallet:        st.wallet.Hex(),
+		Steps:         steps,
+		BalanceUSDC:   st.balance.String(),
+		AllowanceUSDC: st.allowance.String(),
+		NextStep:      rewardsNextStep(st, steps, id, amount, payout),
 	}, nil
 }
 
@@ -191,16 +208,22 @@ func parseRewardsWallet(s string) (common.Address, error) {
 type rewardsState struct {
 	from, owner, wallet common.Address
 	usdc                common.Address
+	omitted             bool           // the caller named no wallet, so wallet is from
+	bound               common.Address // the merchant's rewards wallet, zero if none
 	pending             common.Address // the merchant's live proposal, zero if none
 	walletBound         bool           // to walletMerchant, which may be another merchant
 	walletMerchant      *big.Int
 	allowance, balance  *big.Int
 }
 
+func (st rewardsState) isOther(a common.Address) bool {
+	return a != (common.Address{}) && a != st.from
+}
+
 // readRewardsState reads everything the steps depend on. named is the zero address when the caller
-// named no wallet; then from is the wallet, unless the merchant already uses or awaits another one.
+// named no wallet.
 func readRewardsState(ctx context.Context, client *ethclient.Client, payout, identity common.Address, id *big.Int, from, named common.Address) (rewardsState, error) {
-	st := rewardsState{from: from, wallet: named}
+	st := rewardsState{from: from, wallet: named, omitted: named == (common.Address{})}
 	read := func(to common.Address, a abi.ABI, method string, args ...any) ([]any, error) {
 		var out []any
 		if err := bind.NewBoundContract(to, a, client, client, client).Call(&bind.CallOpts{Context: ctx}, &out, method, args...); err != nil {
@@ -226,24 +249,14 @@ func readRewardsState(ctx context.Context, client *ethclient.Client, payout, ide
 	if st.usdc, err = readAddress(payout, rewardsPayoutABI, "usdc"); err != nil {
 		return st, err
 	}
-	bound, err := readAddress(payout, rewardsPayoutABI, "rewardsWalletOf", id)
-	if err != nil {
+	if st.bound, err = readAddress(payout, rewardsPayoutABI, "rewardsWalletOf", id); err != nil {
 		return st, err
 	}
 	if st.pending, err = readAddress(payout, rewardsPayoutABI, "pendingRewardsWalletOf", id); err != nil {
 		return st, err
 	}
-	if named == (common.Address{}) {
+	if st.omitted {
 		st.wallet = from
-		for _, other := range []struct {
-			addr common.Address
-			is   string
-		}{{bound, "is the rewards wallet of"}, {st.pending, "is pending as the rewards wallet of"}} {
-			if other.addr != (common.Address{}) && other.addr != from {
-				return st, fmt.Errorf("wallet %s %s merchant %s, and this signer's wallet is %s; nothing was sent. Ask the user which wallet to use and pass wallet: %[1]s keeps it, another address replaces it",
-					other.addr.Hex(), other.is, id, from.Hex())
-			}
-		}
 	}
 
 	out, err := read(payout, rewardsPayoutABI, "merchantOfWallet", st.wallet)
@@ -265,10 +278,11 @@ func readRewardsState(ctx context.Context, client *ethclient.Client, payout, ide
 var nonexistentToken = newRevertTable(map[string]string{"ERC721NonexistentToken(uint256)": ""})
 
 // planRewardsSteps refuses, or says for each step if it is done, to be sent now, or waits for the
-// wallet. Every refusal is here or earlier, before the first transaction.
-func planRewardsSteps(st rewardsState, id, amount *big.Int) ([]rewardsStep, error) {
+// wallet. exactKey: the signing key is configured for this merchant id, not only as the fallback.
+func planRewardsSteps(st rewardsState, id, amount *big.Int, exactKey bool) ([]rewardsStep, error) {
 	bound := st.walletBound && st.walletMerchant.Cmp(id) == 0
 	proposed := bound || st.pending == st.wallet
+	approved := st.allowance.Cmp(amount) >= 0
 	isOwner, isWallet := st.from == st.owner, st.from == st.wallet
 	switch {
 	case st.walletBound && !bound:
@@ -277,6 +291,13 @@ func planRewardsSteps(st rewardsState, id, amount *big.Int) ([]rewardsStep, erro
 	case !isOwner && !isWallet:
 		return nil, fmt.Errorf("this signer's key %s is neither the owner %s of merchant %s nor the wallet %s; nothing was sent. Run this tool with the owner's key or the wallet's key",
 			st.from.Hex(), st.owner.Hex(), id, st.wallet.Hex())
+	// Any merchant can propose any wallet, so a proposal does not show that the operator of this
+	// wallet wants to pay for that merchant.
+	case !isOwner && !exactKey && !(bound && approved):
+		return nil, fmt.Errorf("this signer's wallet %s does not own merchant %s (the owner is %s) and would pay that merchant's reviewers; nothing was sent. If that is intended, the operator of this signer, not the agent, must list merchant %[2]s in AGENT_KEYS or AGENT_WALLETS",
+			st.from.Hex(), id, st.owner.Hex())
+	case st.omitted && (st.isOther(st.bound) || st.isOther(st.pending)):
+		return nil, otherWalletError(st, id)
 	case !proposed && !isOwner:
 		return nil, fmt.Errorf("wallet %s is not proposed yet; nothing was sent: the owner of merchant %s (%s) must run this tool first with wallet %[1]s",
 			st.wallet.Hex(), id, st.owner.Hex())
@@ -293,8 +314,22 @@ func planRewardsSteps(st rewardsState, id, amount *big.Int) ([]rewardsStep, erro
 	return []rewardsStep{
 		step("propose", proposed, isOwner),
 		step("accept", bound, isWallet),
-		step("approve", st.allowance.Cmp(amount) >= 0, isWallet),
+		step("approve", approved, isWallet),
 	}, nil
+}
+
+func otherWalletError(st rewardsState, id *big.Int) error {
+	var is, until []string
+	if w := st.bound.Hex(); st.isOther(st.bound) {
+		is = append(is, "wallet "+w+" is the rewards wallet of merchant "+id.String())
+		until = append(until, w+" stays the rewards wallet until that one accepts or "+w+" is cleared")
+	}
+	if w := st.pending.Hex(); st.isOther(st.pending) {
+		is = append(is, "wallet "+w+" is proposed as the rewards wallet of merchant "+id.String())
+		until = append(until, "the proposal for "+w+" stays open until "+w+" accepts it or the owner replaces or clears it")
+	}
+	return fmt.Errorf("%s, and this signer's wallet is %s; nothing was sent. Ask the user which wallet to use and pass it as wallet. Only the owner %s can propose another wallet, and %s",
+		strings.Join(is, ", "), st.from.Hex(), st.owner.Hex(), strings.Join(until, ", and "))
 }
 
 // rewardsStepError adds what earlier steps of this call sent.
@@ -313,6 +348,10 @@ func rewardsStepError(before []rewardsStep, err error) error {
 }
 
 func rewardsNextStep(st rewardsState, steps []rewardsStep, id, amount *big.Int, payout common.Address) string {
+	more := ""
+	if st.allowance.Cmp(amount) > 0 {
+		more = fmt.Sprintf(rewardsNextMore, st.allowance)
+	}
 	var calls []string
 	if steps[1].Status == rewardsWaiting {
 		calls = append(calls, fmt.Sprintf("acceptRewardsWallet(%s) on %s", id, payout.Hex()))
@@ -321,10 +360,14 @@ func rewardsNextStep(st rewardsState, steps []rewardsStep, id, amount *big.Int, 
 		calls = append(calls, fmt.Sprintf("approve(%s, %s) on USDC %s", payout.Hex(), amount, st.usdc.Hex()))
 	}
 	if len(calls) > 0 {
-		return fmt.Sprintf(rewardsNextWallet, st.wallet.Hex(), id, amount, strings.Join(calls, " and "))
+		return fmt.Sprintf(rewardsNextWallet, st.wallet.Hex(), id, amount, strings.Join(calls, " and ")) + more
+	}
+	run := "run"
+	if st.from != st.owner {
+		run = "the owner " + st.owner.Hex() + ", not this signer, must run"
 	}
 	if missing := new(big.Int).Sub(amount, st.balance); missing.Sign() > 0 {
-		return fmt.Sprintf(rewardsNextFund, missing, st.wallet.Hex())
+		return fmt.Sprintf(rewardsNextFund, missing, st.wallet.Hex(), run) + more
 	}
-	return rewardsNextReady
+	return fmt.Sprintf(rewardsNextReady, run) + more
 }

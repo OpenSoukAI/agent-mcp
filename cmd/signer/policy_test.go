@@ -554,7 +554,7 @@ func TestPolicyCLI(t *testing.T) {
 	if code, _, e := run("--provider", "turnkey", "--usdc", "0x00000000000000000000000000000000000000B1", "--max-payment", "5000000"); code == 0 || !strings.Contains(e, "turnkey-user-id") {
 		t.Fatalf("a Turnkey policy without the signer user must be refused, got %d %q", code, e)
 	}
-	code, out, e := run("--provider", "privy", "--usdc", "0x00000000000000000000000000000000000000B1", "--max-payment", "5000000", "--agent-id", "12")
+	code, out, e := run("--provider", "privy", "--usdc", "0x00000000000000000000000000000000000000B1", "--max-payment", "5000000", "--agent-id", "12", "--rewards-merchant-id", "4")
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, e)
 	}
@@ -863,11 +863,11 @@ func TestPolicy_RewardsWallet(t *testing.T) {
 	for _, k := range []string{"REVIEW_REGISTRY_ADDRESS", "COMMISSION_ESCROW_ADDRESS", "MERCHANT_REGISTRY_ADDRESS", "PRODUCT_REGISTRY_ADDRESS", "SPLIT_ROUTER_ADDRESS"} {
 		t.Setenv(k, "0x00000000000000000000000000000000000000A1")
 	}
-	run := func(provider string) (int, string, string) {
+	run := func(provider string, args ...string) (int, string, string) {
 		var out, errb bytes.Buffer
 		resetAddressCache()
-		code := runPolicyCLI(context.Background(), []string{"--provider", provider, "--usdc", rwUSDC.Hex(), "--max-payment", "5", "--agent-id", "12",
-			"--turnkey-user-id", "u1", "--wallet", "0x2ad0aadd90f07263402c01d378740598073e7375"}, &out, &errb)
+		code := runPolicyCLI(context.Background(), append([]string{"--provider", provider, "--usdc", rwUSDC.Hex(), "--max-payment", "5", "--agent-id", "12",
+			"--turnkey-user-id", "u1", "--wallet", "0x2ad0aadd90f07263402c01d378740598073e7375"}, args...), &out, &errb)
 		return code, out.String(), errb.String()
 	}
 	pack := func(a *abi.ABI, m string, args ...any) []byte {
@@ -877,14 +877,22 @@ func TestPolicy_RewardsWallet(t *testing.T) {
 		}
 		return b
 	}
-	propose := pack(&rewardsPayoutABI, "proposeRewardsWallet", big.NewInt(4), rwUSDC)
-	accept := pack(&rewardsPayoutABI, "acceptRewardsWallet", big.NewInt(4))
+	propose := func(id int64) []byte {
+		return pack(&rewardsPayoutABI, "proposeRewardsWallet", big.NewInt(id), rwUSDC)
+	}
+	accept := func(id int64) []byte { return pack(&rewardsPayoutABI, "acceptRewardsWallet", big.NewInt(id)) }
+	noRules := func(t *testing.T, out string) {
+		t.Helper()
+		if strings.Contains(out, "RewardsWallet") || strings.Contains(out, "approve") || strings.Contains(out, "<") {
+			t.Fatal("the policy has a rewards wallet rule or a placeholder")
+		}
+	}
 	approve := func(spender common.Address) []byte { return pack(&usdcABI, "approve", spender, big.NewInt(1000000)) }
 	other := common.HexToAddress("0x00000000000000000000000000000000000000E1")
 
 	t.Run("privy", func(t *testing.T) {
 		newRewardsChain(t)
-		code, out, e := run("privy")
+		code, out, e := run("privy", "--rewards-merchant-id", "4, 9")
 		if code != 0 || e != "" {
 			t.Fatalf("exit %d: %s", code, e)
 		}
@@ -900,26 +908,53 @@ func TestPolicy_RewardsWallet(t *testing.T) {
 			data  []byte
 			want  bool
 		}{
-			{"propose", "84532", rwPayout, "0x0", propose, true},
-			{"accept", "84532", rwPayout, "0x0", accept, true},
+			{"propose for a named merchant", "84532", rwPayout, "0x0", propose(4), true},
+			{"propose for the other named merchant", "84532", rwPayout, "0x0", propose(9), true},
+			{"propose for a merchant not named", "84532", rwPayout, "0x0", propose(5), false},
+			{"accept for a named merchant", "84532", rwPayout, "0x0", accept(4), true},
+			{"accept for the other named merchant", "84532", rwPayout, "0x0", accept(9), true},
+			{"accept for a merchant not named", "84532", rwPayout, "0x0", accept(5), false},
 			{"approve the payout contract", "84532", rwUSDC, "0x0", approve(rwPayout), true},
 			{"approve another spender", "84532", rwUSDC, "0x0", approve(other), false},
 			{"approve on another token", "84532", other, "0x0", approve(rwPayout), false},
 			{"approve on another chain", "8453", rwUSDC, "0x0", approve(rwPayout), false},
 			{"approve with ETH", "84532", rwUSDC, "0x1", approve(rwPayout), false},
 			{"approve on the payout contract", "84532", rwPayout, "0x0", approve(rwPayout), false},
-			{"propose on USDC", "84532", rwUSDC, "0x0", propose, false},
-			{"propose on another chain", "8453", rwPayout, "0x0", propose, false},
-			{"propose with ETH", "84532", rwPayout, "0x1", propose, false},
+			{"propose on USDC", "84532", rwUSDC, "0x0", propose(4), false},
+			{"propose on another chain", "8453", rwPayout, "0x0", propose(4), false},
+			{"propose with ETH", "84532", rwPayout, "0x1", propose(4), false},
 		} {
 			if got := privyAllowsTx(t, doc, tc.chain, tc.to, tc.value, tc.data); got != tc.want {
 				t.Errorf("%s: allowed %v, want %v", tc.name, got, tc.want)
 			}
 		}
-		// The evaluator above reads the field name the same way the rule writes it, so pin it to the
-		// form Privy documents: function_name.param_name.
-		if strings.Count(out, `"field": "approve.spender"`) != 1 {
-			t.Error(`want exactly one condition on "approve.spender"`)
+		// The evaluator above reads the field names the same way the rules write them, so pin them to
+		// the form Privy documents: function_name.param_name.
+		for field, n := range map[string]int{"approve.spender": 1, "proposeRewardsWallet.merchantId": 2, "acceptRewardsWallet.merchantId": 2} {
+			if got := strings.Count(out, `"field": "`+field+`"`); got != n {
+				t.Errorf("%d conditions on %q, want %d", got, field, n)
+			}
+		}
+	})
+
+	t.Run("privy, no merchant named", func(t *testing.T) {
+		newRewardsChain(t)
+		for _, rpc := range []string{os.Getenv("BASE_RPC_URL"), "http://127.0.0.1:1"} {
+			t.Setenv("BASE_RPC_URL", rpc)
+			code, out, e := run("privy")
+			if code != 0 || strings.Count(e, "\n") != 1 || !strings.Contains(e, "--rewards-merchant-id") || !strings.Contains(e, "setup_rewards_wallet will be refused") {
+				t.Fatalf("exit %d, stderr %q; want 0 and one line", code, e)
+			}
+			noRules(t, out)
+		}
+	})
+
+	t.Run("privy, bad merchant id", func(t *testing.T) {
+		newRewardsChain(t)
+		for _, id := range []string{"x", "4,-1", "0x4"} {
+			if code, out, e := run("privy", "--rewards-merchant-id", id); code == 0 || out != "" || !strings.Contains(e, "--rewards-merchant-id") {
+				t.Fatalf("%q: exit %d, stderr %q", id, code, e)
+			}
 		}
 	})
 
@@ -938,13 +973,11 @@ func TestPolicy_RewardsWallet(t *testing.T) {
 				c := newRewardsChain(t)
 				t.Setenv("MERCHANT_REWARDS_PAYOUT_ADDRESS", "")
 				setup(c)
-				code, out, e := run("privy")
+				code, out, e := run("privy", "--rewards-merchant-id", "4")
 				if code != 0 || strings.Count(e, "\n") != 1 || !strings.Contains(e, "MERCHANT_REWARDS_PAYOUT") || !strings.Contains(e, "setup_rewards_wallet") {
 					t.Fatalf("exit %d, stderr %q; want 0 and one line that names what is left out", code, e)
 				}
-				if strings.Contains(out, "RewardsWallet") || strings.Contains(out, "approve") || strings.Contains(out, "<") {
-					t.Fatal("the policy still has a rewards wallet rule or a placeholder")
-				}
+				noRules(t, out)
 			})
 		}
 	})
@@ -953,7 +986,7 @@ func TestPolicy_RewardsWallet(t *testing.T) {
 		newRewardsChain(t)
 		t.Setenv("MERCHANT_REWARDS_PAYOUT_ADDRESS", "")
 		t.Setenv("BASE_RPC_URL", "http://127.0.0.1:1")
-		if code, out, e := run("privy"); code == 0 || out != "" || !strings.Contains(e, "MERCHANT_REWARDS_PAYOUT") {
+		if code, out, e := run("privy", "--rewards-merchant-id", "4"); code == 0 || out != "" || !strings.Contains(e, "MERCHANT_REWARDS_PAYOUT") {
 			t.Fatalf("exit %d, stderr %q; an RPC error must fail the command", code, e)
 		}
 	})
@@ -970,6 +1003,10 @@ func TestPolicy_RewardsWallet(t *testing.T) {
 			t.Setenv("BASE_RPC_URL", "http://127.0.0.1:1")
 			if code, _, e := run(provider); code != 0 || e != "" {
 				t.Fatalf("exit %d %q; the %s policy does not need the payout address", code, e, provider)
+			}
+			code, with, e := run(provider, "--rewards-merchant-id", "4")
+			if code != 0 || with != out || strings.Count(e, "\n") != 1 || !strings.Contains(e, "--rewards-merchant-id has no effect") {
+				t.Fatalf("exit %d %q; the flag must change nothing and say so", code, e)
 			}
 		})
 	}

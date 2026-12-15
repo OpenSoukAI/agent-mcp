@@ -1703,16 +1703,19 @@ func main() {
 			"merchant and approve the payout contract (MerchantRewardsPayout) to spend its USDC. It sends up to " +
 			"three transactions that cost gas: proposeRewardsWallet with the merchant owner's key, then " +
 			"acceptRewardsWallet and the USDC approve with the wallet's key. It moves no USDC itself, but the " +
-			"approval lets the payout contract take up to approve_usdc from the wallet to pay confirmed rewards. " +
-			"Show the user the wallet and the amount, and run it only if they agree. Use needed_usdc from " +
-			"pay_past_commission's preview as approve_usdc (USDC base units, 1000000 = 1 USDC). Pass merchant_id " +
-			"(the claimed listing's merchant id, also when you linked your own identity to it). Omit wallet to " +
-			"use this signer's own wallet. Pass wallet to use another one, or to replace a wallet that is already " +
-			"bound or pending: which one is the user's choice. One call does every step this signer's key can do; " +
-			"a step that another wallet must do has status waiting, and next_step says how. Safe to call " +
-			"repeatedly: a step already done is skipped, and an approval that is already enough is left as it is. " +
-			"Not available with SIGNER_BACKEND turnkey or cdp; a Privy wallet needs signer policy v3. The result " +
-			"carries next_step.",
+			"approval lets the payout contract take up to approve_usdc from the wallet to pay confirmed rewards " +
+			"and the platform fee. Call it first without wallet: nothing is sent, and the message names this " +
+			"signer's own wallet. Show the user the wallet and the amount, and call it with wallet only if they " +
+			"agree. Use needed_usdc from pay_past_commission's preview as approve_usdc (USDC base units, " +
+			"1000000 = 1 USDC). Pass merchant_id (the claimed listing's merchant id, also when you linked your own identity to it). wallet can be " +
+			"another address, also to replace a wallet that is already bound or proposed: which one is the user's " +
+			"choice. One call does every step this signer's key can do; a step that another wallet must do has " +
+			"status waiting, and next_step says how. If this signer does not own merchant_id, it accepts and " +
+			"approves only with a key that its operator listed for that merchant id. Safe to call repeatedly: a " +
+			"step already done is skipped, and an approval that is already enough is left as it is; " +
+			"allowance_usdc says what the payout contract may now take. Not available with SIGNER_BACKEND turnkey " +
+			"or cdp; a Privy wallet needs signer policy v3 made with --rewards-merchant-id. The result carries " +
+			"next_step.",
 	}, handleSetupRewardsWallet)
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
