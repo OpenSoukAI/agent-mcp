@@ -76,7 +76,8 @@ CHAIN_ID=84532 BASE_RPC_URL=… opensouk-signer policy --provider cdp \
 comma-separated list. So does `--rewards-merchant-id`, which only Privy uses: add it when this wallet
 runs `setup_rewards_wallet`. On Privy the signer needs both: the merchant id in this policy, and in
 the signer's own `REWARDS_MERCHANT_IDS` (comma-separated, no wildcard), which the tool checks on every
-backend.
+backend. Removing an id there stops new steps only: a wallet already bound and approved keeps paying
+until its approval is set to 0, or the owner or the wallet itself unbinds it (`clearRewardsWallet`).
 
 ## Apply it
 

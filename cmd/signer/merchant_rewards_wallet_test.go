@@ -385,7 +385,8 @@ func TestSetupRewardsWallet_States(t *testing.T) {
 		return []string{"wallet was omitted, so nothing was sent: this signer's own wallet is " + w.Hex() + " and the owner of merchant 4 is " + owner.Hex() +
 			". Show the user this wallet and approve_usdc " + rwN + "; only if they agree, call again with wallet " + w.Hex()}
 	}
-	stillOpen := "; the proposal for " + third.Hex() + " is open: that wallet can still accept it and replace this one, until the owner " + owner.Hex() + " replaces or clears it"
+	stillOpen := "; the proposal for " + third.Hex() + " is open: that wallet can still accept it and replace this one. The owner " + owner.Hex() +
+		" can stop that by proposing another wallet; clearRewardsWallet removes the proposal too, but it also unbinds this wallet, and then no reward is paid until a wallet is bound again"
 	notListed := []string{"merchant 4 is not in REWARDS_MERCHANT_IDS; nothing was sent. The operator of this signer, not the agent, must add it and restart the signer, " +
 		"and only for a merchant whose reviewers this wallet should pay. Its owner on-chain is " + owner.Hex()}
 

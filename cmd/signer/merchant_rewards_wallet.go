@@ -69,9 +69,10 @@ const (
 	rewardsNextWallet   = "the rewards wallet %[1]s needs its own signer: a second signer process with that wallet's key, because one process uses one key per merchant id. " +
 		"Its operator must set REWARDS_MERCHANT_IDS there to include %[2]s. Then it must run setup_rewards_wallet with merchant_id %[2]s, wallet %[1]s and approve_usdc %[3]s; " +
 		"a wallet without this tool calls %[4]s"
-	rewardsNextPending = "; the proposal for %s is open: that wallet can still accept it and replace this one, until the owner %s replaces or clears it"
-	rewardsNextMore    = "; the payout contract may take %s USDC base units from the wallet, more than approve_usdc"
-	rewardsNotListed   = "merchant %s is not in REWARDS_MERCHANT_IDS; nothing was sent. The operator of this signer, not the agent, must add it and restart the signer, " +
+	rewardsNextPending = "; the proposal for %s is open: that wallet can still accept it and replace this one. " +
+		"The owner %s can stop that by proposing another wallet; clearRewardsWallet removes the proposal too, but it also unbinds this wallet, and then no reward is paid until a wallet is bound again"
+	rewardsNextMore  = "; the payout contract may take %s USDC base units from the wallet, more than approve_usdc"
+	rewardsNotListed = "merchant %s is not in REWARDS_MERCHANT_IDS; nothing was sent. The operator of this signer, not the agent, must add it and restart the signer, " +
 		"and only for a merchant whose reviewers this wallet should pay. Its owner on-chain is %s"
 	rewardsOmitted = "wallet was omitted, so nothing was sent: this signer's own wallet is %[1]s and the owner of merchant %[2]s is %[3]s. " +
 		"Show the user this wallet and approve_usdc %[4]s; only if they agree, call again with wallet %[1]s"

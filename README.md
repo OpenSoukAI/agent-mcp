@@ -89,7 +89,9 @@ same chain, such as a mainnet-test signer next to prod, must set its own `FACILI
 
 List only a merchant whose reviewers this signer's wallet should pay. Owning the merchant id on-chain is not
 enough: anyone can transfer a merchant identity to your wallet. There is no wildcard, a malformed entry stops
-the signer at startup, and a change needs a restart. A Privy wallet also needs a policy made with
+the signer at startup, and a change needs a restart. Removing an id stops new steps only: a wallet already
+bound and approved keeps paying until its approval is set to 0, or the owner or the wallet itself unbinds it
+(`clearRewardsWallet`). A Privy wallet also needs a policy made with
 `--rewards-merchant-id` (see [docs/signer-policies](docs/signer-policies/README.md)).
 
 ### Custom MCP URL
