@@ -79,6 +79,13 @@ const (
 	pastNextNothing   = "nothing to reward"
 	pastNextConfirmed = "rewards are paid automatically; each reviewer gets one payment"
 	pastNextShow      = "show the user this preview; only if they agree, call again with dry_run false and this preview_hash"
+	pastNextWallet    = "show the user this preview; if they want to go on, run setup_rewards_wallet with approve_usdc %s, fund the wallet, then preview again"
+
+	pastNothingPaid = "nothing was paid by this call; "
+	// A repeat confirm with the same hash returns the batch the first one made.
+	pastLostConfirm = "the confirm may have worked; call again with the same commission_bps and preview_hash, which is safe and cannot pay twice; do not preview to find out"
+	pastAlreadyNote = "an earlier confirm with this preview_hash worked; its amounts are in that preview and are not repeated here, " +
+		"so ignore the zero and empty fields, including commission_bps"
 )
 
 func handlePayPastCommission(
@@ -117,20 +124,46 @@ func handlePayPastCommission(
 			http.StatusForbidden:  "the signing key must be the owner of this merchant id; if the message says the merchant is suspended, contact OpenSouk",
 			http.StatusNotFound: "this merchant id is not a claimed listing: pass the placeholder merchant id of the page you claimed, " +
 				"also when you linked your own identity to it",
-			http.StatusConflict:           "nothing was paid by this call; the message says why, and a preview shows the current state",
-			http.StatusServiceUnavailable: "the backend could not read the chain; call again",
+			http.StatusConflict:           pastNothingPaid + "preview again, show the user the new preview, and confirm only if they agree to it",
+			http.StatusServiceUnavailable: pastNothingPaid + "if the message says to retry, call again",
 		}, &out)
 	if err != nil {
 		if batchID, ok := alreadyConfirmedBatch(err, dryRun); ok {
 			return nil, pastCommissionOutput{
-				MerchantID: restID, CommissionBps: in.CommissionBps, Confirmed: true, BatchID: &batchID,
-				PreviewHash: in.PreviewHash, NextStep: pastNextConfirmed,
+				MerchantID: restID, Confirmed: true, BatchID: &batchID,
+				PreviewHash: in.PreviewHash, Note: pastAlreadyNote, NextStep: pastNextConfirmed,
 			}, nil
 		}
-		return nil, pastCommissionOutput{}, withPastDetails(err)
+		err = withPastDetails(err)
+		if !dryRun && confirmMayHaveWorked(err) {
+			err = addAdvice(err, pastLostConfirm)
+		}
+		return nil, pastCommissionOutput{}, err
 	}
 	out.NextStep = pastNextStep(out)
 	return nil, out, nil
+}
+
+// confirmMayHaveWorked is true for every failure that is not a 4xx or the 503 the endpoint sends
+// before it writes anything.
+func confirmMayHaveWorked(err error) bool {
+	var se *restStatusError
+	if !errors.As(err, &se) {
+		return true
+	}
+	return se.Status >= 500 && se.Status != http.StatusServiceUnavailable
+}
+
+func addAdvice(err error, advice string) error {
+	var se *restStatusError
+	if errors.As(err, &se) {
+		if se.Advice != "" {
+			advice = se.Advice + "; " + advice
+		}
+		se.Advice = advice
+		return se
+	}
+	return fmt.Errorf("%w — %s", err, advice)
 }
 
 // alreadyConfirmedBatch reports a 409 that carries batch_id on a confirm: an earlier confirm with
@@ -156,7 +189,7 @@ func pastNextStep(out pastCommissionOutput) string {
 	case out.Purchases == 0:
 		return pastNextNothing
 	case !out.Wallet.Ready:
-		return "run setup_rewards_wallet with approve_usdc " + out.NeededUSDC + ", fund the wallet, then preview again"
+		return fmt.Sprintf(pastNextWallet, out.NeededUSDC)
 	}
 	return pastNextShow
 }
@@ -190,7 +223,10 @@ func withPastDetails(err error) error {
 	if len(extra.Missing) > 0 {
 		parts = append(parts, "missing: "+strings.Join(extra.Missing, ", "))
 		parts = append(parts, "needed_usdc: "+extra.NeededUSDC)
-		se.Advice = "run setup_rewards_wallet and complete every missing step, then preview again"
+		// The backend's text says "confirm again", which would skip the new preview.
+		se.Detail = strings.Replace(se.Detail, ", then confirm again", "", 1)
+		se.Advice = pastNothingPaid + "run setup_rewards_wallet and complete every missing step, then preview again, " +
+			"show the user the new preview, and confirm only if they agree to it"
 	}
 	if len(parts) > 0 {
 		se.Detail += " (" + strings.Join(parts, "; ") + ")"

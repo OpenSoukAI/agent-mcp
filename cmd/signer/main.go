@@ -1687,7 +1687,9 @@ func main() {
 			"fee_usdc, needed_usdc, reviewers, products, excluded counts, the rewards wallet state and " +
 			"preview_hash. Show that preview to the user. Second, only if the user clearly agrees, call again " +
 			"with dry_run false and the preview_hash of the preview they saw. Rewards cannot be withdrawn after " +
-			"you confirm: the backend then pays each reviewer from the merchant's rewards wallet. Each product " +
+			"you confirm: the backend then pays each reviewer from the merchant's rewards wallet. If a confirm " +
+			"fails with an unclear error, it may have worked: call again with the same commission_bps and " +
+			"preview_hash, which cannot pay twice; do not preview to find out. Each product " +
 			"needs an on-chain commission of at least commission_bps first (set_product_commission). " +
 			"commission_bps 1000 = 10%; USDC amounts are base units (1000000 = 1 USDC). Pass merchant_id (the " +
 			"claimed listing's merchant id, also when you linked your own identity to it). The signing key " +

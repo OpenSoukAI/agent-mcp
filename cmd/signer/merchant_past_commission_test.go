@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -115,7 +116,7 @@ func TestPayPastCommission_NextStep(t *testing.T) {
 	}{
 		{"nothing, wallet not ready", true, false, 0, false, "nothing to reward"},
 		{"nothing, wallet ready", true, false, 0, true, "nothing to reward"},
-		{"wallet not ready", true, false, 2, false, "run setup_rewards_wallet with approve_usdc 4200000, fund the wallet, then preview again"},
+		{"wallet not ready", true, false, 2, false, "show the user this preview; if they want to go on, run setup_rewards_wallet with approve_usdc 4200000, fund the wallet, then preview again"},
 		{"ready", true, false, 2, true, "show the user this preview; only if they agree, call again with dry_run false and this preview_hash"},
 		{"confirmed", false, true, 2, true, "rewards are paid automatically; each reviewer gets one payment"},
 	}
@@ -150,6 +151,13 @@ func TestPayPastCommission_AlreadyConfirmed(t *testing.T) {
 		out.NextStep != "rewards are paid automatically; each reviewer gets one payment" {
 		t.Errorf("out = %+v", out)
 	}
+	if out.Note != "an earlier confirm with this preview_hash worked; its amounts are in that preview and are not repeated here, "+
+		"so ignore the zero and empty fields, including commission_bps" {
+		t.Errorf("note = %q", out.Note)
+	}
+	if out.CommissionBps != 0 {
+		t.Errorf("commission_bps = %d, want 0: the input must not be echoed as if the backend confirmed it", out.CommissionBps)
+	}
 
 	_, _, err = callPast(t, http.StatusConflict, `{"error":"purchases changed since the preview; preview again"}`, conf)
 	if err == nil || !strings.Contains(err.Error(), "purchases changed") {
@@ -166,34 +174,108 @@ func TestPayPastCommission_AlreadyConfirmed(t *testing.T) {
 
 func TestPayPastCommission_ErrorDetails(t *testing.T) {
 	cases := []struct {
-		name   string
-		status int
-		reply  string
-		want   []string
+		name    string
+		status  int
+		reply   string
+		confirm bool
+		want    []string
+		notWant []string
 	}{
 		{"below rate", http.StatusConflict,
 			`{"error":"commission_bps is above the on-chain commission of these products; use at most 500","products":[{"product_id":"` +
 				validTestProductID + `","name":"Facts","commission_bps":500}]}`,
-			[]string{"use at most 500", "Facts", "commission_bps 500", validTestProductID}},
+			false, []string{"use at most 500", "Facts", "commission_bps 500", validTestProductID}, nil},
 		{"wallet", http.StatusConflict,
 			`{"error":"the rewards wallet does not cover this run","missing":["bind a rewards wallet","approve the payout contract for 42"],"needed_usdc":"42"}`,
-			[]string{"missing: bind a rewards wallet, approve the payout contract for 42", "needed_usdc: 42", "setup_rewards_wallet"}},
+			true, []string{"missing: bind a rewards wallet, approve the payout contract for 42", "needed_usdc: 42",
+				"nothing was paid by this call; run setup_rewards_wallet and complete every missing step, then preview again, show the user the new preview, and confirm only if they agree to it"},
+			[]string{"confirm again"}},
+		{"stale", http.StatusConflict, `{"error":"purchases changed since the preview; preview again and confirm with the new preview_hash"}`,
+			true, []string{"purchases changed since the preview", "nothing was paid by this call; preview again, show the user the new preview, and confirm only if they agree to it"},
+			[]string{"may have worked"}},
+		{"unavailable", http.StatusServiceUnavailable, `{"error":"commission on past purchases is not available yet on this chain"}`,
+			true, []string{"not available yet", "nothing was paid by this call; if the message says to retry, call again"},
+			[]string{"may have worked"}},
 		{"not claimed", http.StatusNotFound, `{"error":"not a claimed listing"}`,
-			[]string{"(404)", "placeholder merchant id"}},
+			false, []string{"(404)", "placeholder merchant id"}, nil},
 		{"not owner", http.StatusForbidden, `{"error":"only the merchant's owner can set commission"}`,
-			[]string{"(403)", "owner"}},
+			false, []string{"(403)", "owner"}, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := callPast(t, tc.status, tc.reply,
-				pastCommissionInput{MerchantID: "5001", CommissionBps: 1000})
+			in := pastCommissionInput{MerchantID: "5001", CommissionBps: 1000}
+			if tc.confirm {
+				in.DryRun, in.PreviewHash = boolPtr(false), pastHash
+			}
+			_, _, err := callPast(t, tc.status, tc.reply, in)
 			if err == nil {
 				t.Fatal("want error")
 			}
+			t.Logf("error text: %v", err)
 			for _, w := range tc.want {
 				if !strings.Contains(err.Error(), w) {
 					t.Errorf("err = %v, missing %q", err, w)
 				}
+			}
+			for _, w := range tc.notWant {
+				if strings.Contains(err.Error(), w) {
+					t.Errorf("err = %v, must not contain %q", err, w)
+				}
+			}
+		})
+	}
+}
+
+const lostConfirmText = "the confirm may have worked; call again with the same commission_bps and preview_hash, which is safe and cannot pay twice; do not preview to find out"
+
+// A confirm whose answer is unclear may have paid; only a repeat with the same hash is safe.
+func TestPayPastCommission_LostConfirmAnswer(t *testing.T) {
+	drop := func(t *testing.T) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			_ = conn.Close()
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	cases := []struct {
+		name    string
+		server  func(t *testing.T) *httptest.Server
+		confirm bool
+		want    bool
+	}{
+		{"dropped connection, confirm", drop, true, true},
+		{"dropped connection, preview", drop, false, false},
+		{"500, confirm", func(t *testing.T) *httptest.Server {
+			return fakeBackend(t, http.StatusInternalServerError, `{"error":"internal error"}`, &capturedRequest{})
+		}, true, true},
+		{"500, preview", func(t *testing.T) *httptest.Server {
+			return fakeBackend(t, http.StatusInternalServerError, `{"error":"internal error"}`, &capturedRequest{})
+		}, false, false},
+		{"undecodable 200, confirm", func(t *testing.T) *httptest.Server {
+			return fakeBackend(t, http.StatusOK, `not json`, &capturedRequest{})
+		}, true, true},
+		{"409, confirm", func(t *testing.T) *httptest.Server {
+			return fakeBackend(t, http.StatusConflict, `{"error":"purchases changed since the preview"}`, &capturedRequest{})
+		}, true, false},
+		{"403, confirm", func(t *testing.T) *httptest.Server {
+			return fakeBackend(t, http.StatusForbidden, `{"error":"no"}`, &capturedRequest{})
+		}, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			useFakeBackend(t, tc.server(t), "5001")
+			in := pastCommissionInput{MerchantID: "5001", CommissionBps: 1000}
+			if tc.confirm {
+				in.DryRun, in.PreviewHash = boolPtr(false), pastHash
+			}
+			_, _, err := handlePayPastCommission(t.Context(), nil, in)
+			if err == nil {
+				t.Fatal("want error")
+			}
+			t.Logf("error text: %v", err)
+			if got := strings.Contains(err.Error(), lostConfirmText); got != tc.want {
+				t.Errorf("has lost-confirm text = %v, want %v: %v", got, tc.want, err)
 			}
 		})
 	}
