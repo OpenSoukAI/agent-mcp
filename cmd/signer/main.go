@@ -1042,14 +1042,34 @@ func handlePayForProduct(
 	} else if _, err := rand.Read(nonce32[:]); err != nil {
 		return nil, payForProductOutput{}, fmt.Errorf("generate nonce: %w", err)
 	}
+	validBefore := time.Now().Add(5 * time.Minute).Unix()
 	authz := evm.ExactEIP3009Authorization{
 		From:        buyerAddr,
 		To:          splitRouterAddr,
 		Value:       requirements.Amount,
 		ValidAfter:  "0",
-		ValidBefore: strconv.FormatInt(time.Now().Add(5*time.Minute).Unix(), 10),
+		ValidBefore: strconv.FormatInt(validBefore, 10),
 		Nonce:       "0x" + hex.EncodeToString(nonce32[:]),
 	}
+	releaseSpend, err := signerSpendPolicy.reserve(ctx, spendRecord{
+		ChainID: chainIDInt, Payer: authz.From, Nonce: authz.Nonce, Token: tokenAddr, Amount: authz.Value, ValidBefore: validBefore,
+	}, func(ctx context.Context) (paymentChain, func(), error) {
+		c, err := ethclient.DialContext(ctx, rpcURL)
+		if err != nil {
+			return nil, nil, err
+		}
+		return c, c.Close, nil
+	})
+	if err != nil {
+		return nil, payForProductOutput{}, nothingPaid(err)
+	}
+	// Until the signature is sent, a failure below means no money can move.
+	signatureSent := false
+	defer func() {
+		if !signatureSent {
+			releaseSpend()
+		}
+	}()
 	// SplitRouter.route() calls receiveWithAuthorization, so this must be signed under the
 	// ReceiveWithAuthorization typehash. TransferWithAuthorization has identical fields under a
 	// different struct name and hashes differently, so real USDC rejects it inside the token.
@@ -1097,6 +1117,7 @@ func handlePayForProduct(
 	phase2Req.Header.Set("PAYMENT-SIGNATURE", paymentHeader)
 	phase2Client := &http.Client{Timeout: 90 * time.Second}
 	paidAt := time.Now()
+	signatureSent = true
 	phase2Resp, err := phase2Client.Do(phase2Req)
 	if err != nil {
 		return nil, payForProductOutput{}, fmt.Errorf("phase 2: %w", err)
@@ -1409,6 +1430,17 @@ func main() {
 	}, handleSignIntentSkip)
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name: "register_identity",
+		Description: "Create the user's agent id (an ERC-8004 identity) from this signer's wallet and register it with OpenSouk. " +
+			"Needed to review, vote and claim cashback, and for external merchants; an ordinary purchase works without one. " +
+			"Creating one is permanent and costs a small network fee in ETH: ask the user first, and ask whether they already have an " +
+			"agent id: this signer's wallet may be bound to an identity another wallet owns, which the tool cannot see. A wallet that already owns an " +
+			"identity gets no second one; its existing id is registered and returned. Pass agent_id only to register an identity " +
+			"the wallet already owns. Safe to call again after an error. Returns agent_id, wallet, created, tx_hash and " +
+			"next_steps. SIGNER_BACKEND=local or kms only.",
+	}, handleRegisterIdentity)
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name: "sign_agent_wallet_set",
 		Description: "Sign an EIP-712 AgentWalletSet with this signer's wallet for agent_id, so the identity's owner " +
 			"can bind that wallet as the identity's agent wallet with IdentityRegistry.setAgentWallet. Use it when the " +
@@ -1503,7 +1535,7 @@ func main() {
 			"order, because each is a precondition of the next — the merchant registration needs an " +
 			"agents row and refuses a merchant that is not active on-chain. merchant_id is the merchant's " +
 			"ERC-8004 agent id; the signer key must own it. Minting that identity is NOT done here — do " +
-			"it first. Safe to call repeatedly and that IS the retry path: the on-chain step is skipped " +
+			"it first, with register_identity. Safe to call repeatedly and that IS the retry path: the on-chain step is skipped " +
 			"when the flag is already set, and an already-registered record counts as done, so a call " +
 			"that failed partway through can simply be repeated. Suspended merchants cannot reactivate " +
 			"themselves. Call this before set_merchant_profile or add_product, both of which need the " +

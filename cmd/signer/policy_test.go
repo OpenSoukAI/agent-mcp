@@ -446,7 +446,8 @@ func TestTxMethodsMatchTheTools(t *testing.T) {
 	for _, m := range rewardsPayoutMethods {
 		listed[m] = true
 	}
-	listed["approve"] = true // USDC, pinned to the payout contract: TestPolicy_RewardsWallet
+	listed["approve"] = true  // USDC, pinned to the payout contract: TestPolicy_RewardsWallet
+	listed["register"] = true // register_identity refuses every provider backend: TestRegisterIdentity_ProviderRefuses
 	if !reflect.DeepEqual(used, listed) {
 		t.Fatalf("tools send %v, the policies list %v", used, listed)
 	}

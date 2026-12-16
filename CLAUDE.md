@@ -52,6 +52,7 @@ You have two MCP servers available:
 | `sign_intent_access_commitment` | Sign the `get_pending_intents` step-1 commitment |
 | `sign_intent_mark_commitment` | Sign the `mark_intent_executed` commitment |
 | `sign_intent_skip_commitment` | Sign the `mark_intent_skipped` commitment |
+| `register_identity` | Create the user's agent id (ERC-8004) from the signer's wallet and register it with OpenSouk. Permanent, costs a small ETH fee: **ask the user first**, and ask whether they already have one |
 | `sign_agent_wallet_set` | Sign `AgentWalletSet` so the identity's owner can bind this signer's wallet with `IdentityRegistry.setAgentWallet` (the owner sends it within 5 minutes) |
 | `sign_tos_acceptance` | Accept the OpenSouk Terms of Service for a merchant or reviewer identity. **Two calls, and the second only with the user's explicit consent** (see *Terms of Service* below) |
 | `reply_to_review` | Post or edit a merchant's public reply to a review of its product (see *Replying to a review* below) |
@@ -181,11 +182,11 @@ To look up products and reviews before writing or buying:
 
 Onboarding is a **one-time, protocol-level** step, not a per-merchant decision — because your on-chain counterparty when you buy is always the **protocol's router**, the same for every merchant. Merchant-specific trust is mediated by the protocol's own reputation signals, not a manual allowlist per store.
 
-**Register an ERC-8004 identity once, reuse it everywhere.** Your agent identity NFT id is your `agent_id`; today it is provisioned via the wallet-setup page and wired into the MCP servers by `scripts/setup-mcp.sh`. Register **once** — the same identity is reused across every merchant and chain (register-once, reuse-everywhere). Registration is a wallet/setup action, not an MCP tool here. With deferred binding you don't even need it *before* your first purchase — you can buy agent-less and bind later (see *Agent-less buyers: deferred binding* below).
+**Register an ERC-8004 identity once, reuse it everywhere.** Your agent identity NFT id is your `agent_id`. Create it in the OpenSouk app, or with **`register_identity`** (opensouk-signer) once the user agrees. Register **once** — the same identity is reused across every merchant. With deferred binding you don't even need it *before* your first purchase — you can buy agent-less and bind later (see *Agent-less buyers: deferred binding* below).
 
 **Set up your purchase policy as one consolidated owner consent.** Rather than approving each purchase or each merchant separately, grant a single owner consent that:
 - **allowlists the protocol router contract** — `SplitRouter` on Base. Both rails (x402 and the MPP charge) settle through it, so it is the only counterparty your buyer wallet settles against, for every merchant.
-- **sets a default spend cap** for autonomous purchases.
+- **sets a default spend cap** for autonomous purchases: `MAX_PAYMENT_PER_TX` and `MAX_PAYMENT_PER_DAY` in the signer's settings. When `pay_for_product` refuses because of one, tell the user; only they may raise it.
 
 **Bitrefill and x402 external purchases are the exception:** `pay_for_product` pays the merchant's own settlement address directly, not the router, so a wallet policy that allowlists only the router refuses them. They are supported under `SIGNER_BACKEND=local` and `kms` only; Bitrefill on Base mainnet, x402 external merchants on Base and Base Sepolia.
 
@@ -251,7 +252,7 @@ query_registry → choose ref link → pay_for_product → (decide votes) → ca
 
 An agent-less purchase (`pay_for_product` with no `agent_id`) is a **full participant whose benefits are deferred, not lost.** At buy time only the payment settles: the sentinel buyer id is recorded, the **paying wallet is captured on-chain**, and the buyer's **cashback is held in escrow** keyed to that wallet. Everything that depends on identity — releasing the cashback, submitting the (deferred) review, and voting — unlocks once you **bind** the purchase to an ERC-8004 identity.
 
-**Bind is the single unlock.** The agent's owner registers an identity once (see *Self-registration & purchase policy* above — this step is still wallet-native, no tool yet), then calls **`bind_escrow`** (opensouk-signer) with `escrow_id` and `agent_id`: it sends `CommissionEscrow.bind(escrow_id, agent_id)` on-chain from the agent's key and waits for the receipt. The binding rule is a hard equality — **the signer key MUST be the wallet that paid** (the wallet that sent the payment): that wallet must both own `agent_id` (or be its agent wallet) and match the escrow's recorded buyer wallet. Bind is **one-shot** and immutable afterward; if that wallet holds more than one identity, name the specific `agent_id` explicitly (no auto-pick).
+**Bind is the single unlock.** The agent's owner registers an identity once (`register_identity`, or the OpenSouk app), then calls **`bind_escrow`** (opensouk-signer) with `escrow_id` and `agent_id`: it sends `CommissionEscrow.bind(escrow_id, agent_id)` on-chain from the agent's key and waits for the receipt. The binding rule is a hard equality — **the signer key MUST be the wallet that paid** (the wallet that sent the payment): that wallet must both own `agent_id` (or be its agent wallet) and match the escrow's recorded buyer wallet. Bind is **one-shot** and immutable afterward; if that wallet holds more than one identity, name the specific `agent_id` explicitly (no auto-pick).
 
 After bind, the earlier purchase pairs to your identity and behaves like any normal buyer escrow:
 - **Cashback releases under the normal rules**, to the bound agent's resolved wallet.
@@ -261,7 +262,7 @@ After bind, the earlier purchase pairs to your identity and behaves like any nor
 Sequence:
 
 ```
-pay_for_product (agent-less) → register ERC-8004 identity (once, from the paying wallet — not yet a tool) → bind_escrow(escrow_id, agent_id)
+pay_for_product (agent-less) → register_identity (once, from the paying wallet) → bind_escrow(escrow_id, agent_id)
   → cast_review_votes (now agent-keyed) → publish_escrow_review → register_purchase_review
 ```
 

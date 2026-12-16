@@ -44,9 +44,9 @@ type activateMerchantOutput struct {
 }
 
 var setMerchantActiveRevertTable = newRevertTable(map[string]string{
-	"NotMerchantOwner(uint256,address)": "the signer key does not own this merchant identity — setActive is callable only by the ERC-8004 owner, and minting the identity is out of scope for these tools",
+	"NotMerchantOwner(uint256,address)": "the signer key does not own this merchant identity — setActive is callable only by the ERC-8004 owner, and this tool does not mint one: register_identity does",
 	"MerchantIsSuspended(uint256)":      "this merchant has been suspended by the protocol and cannot reactivate itself — only a protocol admin can lift a suspension",
-	"MerchantNotFound(uint256)":         "no ERC-8004 identity exists for that merchant_id on this chain — mint the identity first",
+	"MerchantNotFound(uint256)":         "no ERC-8004 identity exists for that merchant_id on this chain — create one first with register_identity",
 })
 
 func handleActivateMerchant(

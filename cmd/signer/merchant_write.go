@@ -77,24 +77,40 @@ func (w merchantWrite) transact(
 	auth *bind.TransactOpts,
 	args ...any,
 ) (string, error) {
+	receipt, err := w.transactReceipt(ctx, client, contractAddr, auth, args...)
+	if err != nil {
+		return "", err
+	}
+	return receipt.TxHash.Hex(), nil
+}
+
+// transactReceipt is transact for a caller that reads the mined transaction's logs.
+func (w merchantWrite) transactReceipt(
+	ctx context.Context,
+	client *ethclient.Client,
+	contractAddr common.Address,
+	auth *bind.TransactOpts,
+	args ...any,
+) (*types.Receipt, error) {
 	contract := bind.NewBoundContract(contractAddr, w.abi, client, client, client)
 
 	tx, err := contract.Transact(auth, w.method, args...)
 	if err != nil {
 		if msg, ok := w.reverts.lookupErr(err); ok {
-			return "", fmt.Errorf("%s would revert: %s", w.tool, msg)
+			return nil, fmt.Errorf("%s would revert: %s", w.tool, msg)
 		}
-		return "", fmt.Errorf("%s tx: %w (%s)", w.tool, err, w.advice)
+		return nil, fmt.Errorf("%s tx: %w (%s)", w.tool, err, w.advice)
 	}
 
 	receipt, err := bind.WaitMined(ctx, client, tx)
 	if err != nil {
-		return "", fmt.Errorf("%s tx %s was sent, but it is not known if it was mined: %w", w.tool, tx.Hash().Hex(), err)
+		return nil, fmt.Errorf("%s tx %s was sent, but it is not known if it was mined: %w", w.tool, tx.Hash().Hex(), err)
 	}
 	if receipt.Status != types.ReceiptStatusSuccessful {
-		return "", fmt.Errorf("%s tx reverted: %s (%s)", w.tool, tx.Hash().Hex(), w.advice)
+		return nil, fmt.Errorf("%s tx reverted: %s (%s)", w.tool, tx.Hash().Hex(), w.advice)
 	}
-	return tx.Hash().Hex(), nil
+	receipt.TxHash = tx.Hash()
+	return receipt, nil
 }
 
 // parseMerchantID accepts the decimal ERC-8004 agentId that identifies the merchant.

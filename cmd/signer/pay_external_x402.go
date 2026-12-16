@@ -457,11 +457,17 @@ func (p *extPurchase) authorizeX402(ctx context.Context, in payForProductInput, 
 		FromBlock: from, CreatedAt: ts, UpdatedAt: ts, State: stateAwaitingTx,
 	}
 	p.env.stamp(&p.entry)
+	releaseSpend, err := p.reserveSpend(ctx)
+	if err != nil {
+		return "", "", err
+	}
 	if err := writeOutboxEntry(p.env.dir, p.entry); err != nil {
+		releaseSpend()
 		return "", "", fmt.Errorf("record the purchase in the outbox at %s: %v", p.env.dir, err)
 	}
 	name, header, err := p.x402PaymentHeader(ctx, payer, nonceHex, validBefore, o)
 	if err != nil {
+		releaseSpend()
 		if rerr := removeOutboxEntry(p.env.dir, p.chainID, nonceHex); rerr != nil {
 			return "", "", fmt.Errorf("%w (the outbox entry for nonce %s could not be removed: %v)", err, nonceHex, rerr)
 		}

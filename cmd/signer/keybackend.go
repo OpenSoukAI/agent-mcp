@@ -163,5 +163,18 @@ func (ks *keystore) ExactKeyFor(agentID string) (Signer, error) {
 	return nil, fmt.Errorf("no key is configured for agent %s itself, and this tool does not use the fallback key: list agent %s in AGENT_KEYS or AGENT_WALLETS", agentID, agentID)
 }
 
+// holds reports whether one of this signer's keys is the wallet addr.
+func (ks *keystore) holds(addr common.Address) bool {
+	if ks.fallback != nil && ks.fallback.Address() == addr {
+		return true
+	}
+	for _, k := range ks.keys {
+		if k.Address() == addr {
+			return true
+		}
+	}
+	return false
+}
+
 // signerKeys is initialized once in main() before the server starts.
 var signerKeys *keystore
