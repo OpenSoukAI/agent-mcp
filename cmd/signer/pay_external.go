@@ -279,11 +279,17 @@ func (p *extPurchase) authorize(ctx context.Context, in payForProductInput, agen
 		FromBlock: from, CreatedAt: ts, UpdatedAt: ts, State: stateAwaitingTx,
 	}
 	p.env.stamp(&p.entry)
+	releaseSpend, err := p.reserveSpend(ctx)
+	if err != nil {
+		return "", err
+	}
 	if err := writeOutboxEntry(p.env.dir, p.entry); err != nil {
+		releaseSpend()
 		return "", fmt.Errorf("record the purchase in the outbox at %s: %v", p.env.dir, err)
 	}
 	header, err := p.signTransfer(ctx, payer, nonceHex, validBefore, req)
 	if err != nil {
+		releaseSpend()
 		// No signature left the process: drop the entry so it does not linger as awaiting_tx.
 		if rerr := removeOutboxEntry(p.env.dir, p.chainID, invoiceID); rerr != nil {
 			return "", fmt.Errorf("%w (the outbox entry for invoice %s could not be removed: %v)", err, invoiceID, rerr)
@@ -291,6 +297,18 @@ func (p *extPurchase) authorize(ctx context.Context, in payForProductInput, agen
 		return "", err
 	}
 	return header, nil
+}
+
+// reserveSpend counts p.entry against MAX_PAYMENT_PER_DAY before its transfer is signed.
+func (p *extPurchase) reserveSpend(ctx context.Context) (func(), error) {
+	token, err := entryToken(p.entry)
+	if err != nil {
+		return nil, err
+	}
+	return signerSpendPolicy.reserve(ctx, spendRecord{
+		ChainID: p.entry.ChainID, Payer: p.entry.Payer, Nonce: p.entry.Nonce, Token: token.Hex(),
+		Amount: p.entry.AmountUSDC, ValidBefore: p.entry.ValidBefore,
+	}, func(context.Context) (paymentChain, func(), error) { return p.env.chain, func() {}, nil })
 }
 
 func (p *extPurchase) signTransfer(ctx context.Context, payer common.Address, nonceHex string, validBefore int64, req x402types.PaymentRequirements) (string, error) {

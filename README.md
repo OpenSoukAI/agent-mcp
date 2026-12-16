@@ -84,6 +84,25 @@ reports only the entries it recorded itself (same chain, facilitator and SplitRo
 same chain, such as a mainnet-test signer next to prod, must set its own `FACILITATOR_ORIGIN`. Set
 `SIGNER_RESPONSE_DIR` too if it should keep a separate outbox.
 
+### Spending limits
+
+| Variable | Default | Use |
+|---|---|---|
+| `MAX_PAYMENT_PER_TX` | none | The most one `pay_for_product` payment may cost. With it set, the agent must pass `max_amount` on every call |
+| `MAX_PAYMENT_PER_DAY` | none | The most `pay_for_product` may spend in any 24 hours, over all of this signer's wallets on the chain |
+
+Both are in USDC base units (1 USDC is `1000000`), and a change needs a restart. Set them in `signer.env` (below), so
+every client on the machine that starts the signer gets the same limits.
+
+For the daily limit, the signer records each payment before signing it, in `~/.config/opensouk/spending` (next to the
+response directory), so a restart does not reset the count. A payment that fails after it was signed counts until its
+authorization expires, about six minutes; then it stops counting if no money moved. If a record cannot be read, the
+signer refuses to pay. Payments made while the limit was not set are not counted, and neither are network fees or
+`setup_rewards_wallet` and `pay_past_commission`.
+
+With a local key these limits bind the agent's tool calls, not a program that can read the key or edit these files. For
+that, use a remote backend with a policy (below).
+
 ### Merchants this signer may pay rewards for
 
 | Variable | Default | Use |
@@ -141,6 +160,7 @@ After setup, your agent has access to:
 | `sign_review_commitment` | Sign the EIP-712 commitment from `submit_admin_approved_review` step 1 |
 | `sign_vote_commitment` | Sign the EIP-712 commitment from `cast_review_votes` step 1 |
 | `get_bitrefill_order` | Fetch the code of a Bitrefill purchase that `pay_for_product` returned as pending, and retry its queued purchase report |
+| `register_identity` | Create the wallet's agent id (ERC-8004) and register it with OpenSouk; permanent, costs a small ETH fee. `local` and `kms` only |
 | `sign_tos_acceptance` | Accept the Terms of Service for a merchant or reviewer identity: a preview call, then a signing call only after the user agrees |
 | `reply_to_review` | Post or edit a merchant's public reply to a review of its product (editable for 7 days) |
 
@@ -197,23 +217,26 @@ the signer refuses to start and says so.
 In your own terminal (it refuses to run without one), let the signer write the key for you:
 
 ```bash
-npx -y @opensouk/signer@0.1.5 init --agent-id <your agent id>
+npx -y @opensouk/signer init
 ```
 
-It asks for the private key with the input hidden, checks that the key is the owner or bound wallet
-of that agent on-chain, then stores it as `AGENT_PRIVATE_KEY` in `signer.env` (see below; mode 600,
+It asks for the private key with the input hidden and for your agent id, checks that the key is the
+owner or bound wallet of that agent on-chain, then stores it as `AGENT_PRIVATE_KEY` in `signer.env` (see below; mode 600,
 other lines kept). A seed phrase is refused: export the private key instead.
+
+No agent id yet? Leave it empty: the key is stored without the on-chain check. You can buy without
+one, and your agent can create one later with `register_identity`.
 
 | Flag | Default | |
 |---|---|---|
-| `--agent-id` | | the ERC-8004 agent id the key must control |
+| `--agent-id` | asked for | the ERC-8004 agent id the key must control |
 | `--chain-id` | `8453` | chain to check against |
 | `--rpc-url` | `https://mainnet.base.org` | JSON-RPC endpoint for that check |
 | `--keychain` | off | macOS only: store in the Keychain (service `opensouk-signer`) instead of the file |
 | `--force` | off | replace a key that is already set; without it `init` stops |
 
-`init` asks for the agent id if `--agent-id` is omitted, and falls back to the `CHAIN_ID` and
-`BASE_RPC_URL` environment variables when the chain and RPC flags are absent.
+`init` falls back to the `CHAIN_ID` and `BASE_RPC_URL` environment variables when the chain and RPC
+flags are absent.
 
 The file is `SIGNER_ENV_FILE` if set. An empty value or the `REPLACE_WITH_AGENT_KEY` placeholder
 counts as no key.

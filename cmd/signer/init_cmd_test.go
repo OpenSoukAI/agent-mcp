@@ -80,7 +80,7 @@ func TestRunInit_KeyNeverPrinted(t *testing.T) {
 	if code := runInit(context.Background(), []string{"--agent-id", "7"}, d); code != 0 {
 		t.Fatalf("exit = %d", code)
 	}
-	if prompt != "Private key of the account that owns your agent (input hidden): " {
+	if prompt != "Private key of your agent's wallet (input hidden): " {
 		t.Fatalf("prompt = %q", prompt)
 	}
 	if !strings.Contains(errOut.String()+out.String(), "key for "+testKeyAddr(t)+" read") {
@@ -160,7 +160,7 @@ func identityDeps(t *testing.T, errOut *bytes.Buffer, env map[string]string, lin
 		isTerminal: func() bool { return true },
 		readSecret: func(string) (string, error) { return testKeyHex, nil },
 		readLine: func(p string) (string, error) {
-			if p != "Agent ID (the # on your OpenSouk dashboard): " {
+			if p != "Agent ID (the # on your OpenSouk dashboard; leave empty if you have none yet): " {
 				t.Fatalf("prompt = %q", p)
 			}
 			return line, nil
@@ -186,7 +186,7 @@ func TestRunInit_AsksForAgentID(t *testing.T) {
 }
 
 func TestRunInit_BadAgentID(t *testing.T) {
-	for _, in := range []string{"", "abc", "0", "-3", "1.5"} {
+	for _, in := range []string{"abc", "0", "-3", "1.5"} {
 		var calls []identityCall
 		var errOut bytes.Buffer
 		d := identityDeps(t, &errOut, nil, in, common.Address{}, common.Address{}, nil, &calls)
@@ -641,6 +641,30 @@ func TestRunInit_WarnsWhenAgentKeysListsTheAgent(t *testing.T) {
 		got := strings.Contains(errOut.String(), "AGENT_KEYS in "+path+" has an entry for agent 7")
 		if got != c.warn || strings.Contains(out.String()+errOut.String(), other) {
 			t.Fatalf("%q: warned = %v, want %v: %q", c.keys, got, c.warn, errOut.String())
+		}
+	}
+}
+
+// A new user has no agent id yet: the key is stored with no chain check, and init says what is next.
+func TestRunInit_NoAgentID(t *testing.T) {
+	for _, line := range []string{"", "  "} {
+		d, out, errOut, envPath := storageDeps(t, "linux")
+		d.readLine = func(string) (string, error) { return line, nil }
+		d.identity = func(context.Context, int64, string, *big.Int) (common.Address, common.Address, error) {
+			t.Fatal("identity checked without an agent id")
+			return common.Address{}, common.Address{}, nil
+		}
+		if code := runInit(context.Background(), nil, d); code != 0 {
+			t.Fatalf("%q: exit = %d %s", line, code, errOut.String())
+		}
+		b, err := os.ReadFile(envPath)
+		if err != nil || !strings.Contains(string(b), "AGENT_PRIVATE_KEY=0x"+testKeyHex) {
+			t.Fatalf("key not stored: %v", err)
+		}
+		for _, want := range []string{"no agent id given", testKeyAddr(t), "ask your agent to create one"} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("output lacks %q: %s", want, out.String())
+			}
 		}
 	}
 }

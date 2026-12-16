@@ -52,6 +52,9 @@ func sepoliaHint(chainID int64) string {
 // warnAgentKeys flags an AGENT_KEYS entry for agentID in the env file: the signer picks it over
 // AGENT_PRIVATE_KEY for that agent.
 func warnAgentKeys(d initDeps, path string, entries [][2]string, agentID *big.Int) {
+	if agentID == nil {
+		return
+	}
 	for _, e := range entries {
 		if e[0] != "AGENT_KEYS" {
 			continue
@@ -62,6 +65,13 @@ func warnAgentKeys(d initDeps, path string, entries [][2]string, agentID *big.In
 				return
 			}
 		}
+	}
+}
+
+func printInitNext(d initDeps, addr common.Address, agentID *big.Int) {
+	fmt.Fprintln(d.out, "restart your MCP client so the signer picks it up")
+	if agentID == nil {
+		fmt.Fprintf(d.out, "no agent id given: check that %s is the wallet you meant. You can buy without an agent id; to review and earn, ask your agent to create one\n", addr.Hex())
 	}
 }
 
@@ -118,7 +128,7 @@ func defaultInitDeps() initDeps {
 func runInit(ctx context.Context, args []string, d initDeps) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(d.errOut)
-	agentFlag := fs.String("agent-id", "", "ERC-8004 agent id")
+	agentFlag := fs.String("agent-id", "", "ERC-8004 agent id; leave out if you have none yet")
 	chainFlag := fs.Int64("chain-id", 0, "chain id")
 	rpcFlag := fs.String("rpc-url", "", "JSON-RPC URL")
 	keychainFlag := fs.Bool("keychain", false, "store the key in the macOS Keychain")
@@ -177,7 +187,7 @@ func runInit(ctx context.Context, args []string, d initDeps) int {
 		}
 	}
 
-	raw, err := d.readSecret("Private key of the account that owns your agent (input hidden): ")
+	raw, err := d.readSecret("Private key of your agent's wallet (input hidden): ")
 	if err != nil {
 		fmt.Fprintln(d.errOut, "opensouk-signer init: could not read the key")
 		return 1
@@ -191,47 +201,24 @@ func runInit(ctx context.Context, args []string, d initDeps) int {
 
 	agentStr := strings.TrimSpace(*agentFlag)
 	if agentStr == "" {
-		if agentStr, err = d.readLine("Agent ID (the # on your OpenSouk dashboard): "); err != nil {
+		if agentStr, err = d.readLine("Agent ID (the # on your OpenSouk dashboard; leave empty if you have none yet): "); err != nil {
 			fmt.Fprintln(d.errOut, "opensouk-signer init: could not read the agent id")
 			return 1
 		}
 		agentStr = strings.TrimSpace(agentStr)
 	}
-	agentID, ok := new(big.Int).SetString(agentStr, 10)
-	if !ok || agentID.Sign() <= 0 {
-		fmt.Fprintln(d.errOut, "opensouk-signer init: agent ID must be a positive whole number")
-		return 2
-	}
-
-	chainID := *chainFlag
-	if chainID == 0 {
-		chainStr := defaultChainID
-		if v, ok := d.lookup("CHAIN_ID"); ok && v != "" {
-			chainStr = v
-		}
-		if chainID, err = strconv.ParseInt(chainStr, 10, 64); err != nil || chainID <= 0 {
-			fmt.Fprintf(d.errOut, "opensouk-signer init: invalid chain id %q\n", chainStr)
+	// agentID stays nil for a user who has no identity yet: there is nothing to check on chain.
+	var agentID *big.Int
+	if agentStr != "" {
+		id, ok := new(big.Int).SetString(agentStr, 10)
+		if !ok || id.Sign() <= 0 {
+			fmt.Fprintln(d.errOut, "opensouk-signer init: agent ID must be a positive whole number")
 			return 2
 		}
-	}
-	rpcURL := *rpcFlag
-	if rpcURL == "" {
-		rpcURL = defaultRPCURL
-		if v, ok := d.lookup("BASE_RPC_URL"); ok && v != "" {
-			rpcURL = v
+		agentID = id
+		if code := checkInitIdentity(ctx, d, addr, agentID, *chainFlag, *rpcFlag); code != 0 {
+			return code
 		}
-	}
-
-	idCtx, cancel := context.WithTimeout(ctx, initChainTimeout)
-	owner, bound, err := d.identity(idCtx, chainID, rpcURL, agentID)
-	cancel()
-	if err != nil {
-		fmt.Fprintf(d.errOut, "opensouk-signer init: could not check the identity on chain %d: %v (RPC %s).%s\n", chainID, err, rpcURL, sepoliaHint(chainID))
-		return 1
-	}
-	if addr != owner && (bound == (common.Address{}) || addr != bound) {
-		fmt.Fprintf(d.errOut, "opensouk-signer init: key %s is neither the owner nor the bound wallet of agent %s on chain %d (owner %s, read from %s). Use the owner's key, or bind this wallet to the agent first with the sign_agent_wallet_set tool.%s\n", addr.Hex(), agentID, chainID, owner.Hex(), rpcURL, sepoliaHint(chainID))
-		return 1
 	}
 
 	if *keychainFlag {
@@ -266,10 +253,11 @@ func runInit(ctx context.Context, args []string, d initDeps) int {
 		}
 		fmt.Fprintf(d.out, "stored AGENT_PRIVATE_KEY in the macOS Keychain (service %s)\n", keychainService)
 		warnAgentKeys(d, path, entries, agentID)
-		fmt.Fprintln(d.out, "restart your MCP client so the signer picks it up")
+		printInitNext(d, addr, agentID)
 		return 0
 	}
 
+	var ok bool
 	if path, existing, entries, ok = readInitEnvFile(d); !ok {
 		return 1
 	}
@@ -288,7 +276,42 @@ func runInit(ctx context.Context, args []string, d initDeps) int {
 	}
 	fmt.Fprintf(d.out, "stored AGENT_PRIVATE_KEY in %s\n", path)
 	warnAgentKeys(d, path, entries, agentID)
-	fmt.Fprintln(d.out, "restart your MCP client so the signer picks it up")
+	printInitNext(d, addr, agentID)
+	return 0
+}
+
+// checkInitIdentity checks that addr owns agentID or is its bound wallet. It returns init's exit
+// code, 0 when the key is right; on failure it has already reported the error.
+func checkInitIdentity(ctx context.Context, d initDeps, addr common.Address, agentID *big.Int, chainID int64, rpcURL string) int {
+	var err error
+	if chainID == 0 {
+		chainStr := defaultChainID
+		if v, ok := d.lookup("CHAIN_ID"); ok && v != "" {
+			chainStr = v
+		}
+		if chainID, err = strconv.ParseInt(chainStr, 10, 64); err != nil || chainID <= 0 {
+			fmt.Fprintf(d.errOut, "opensouk-signer init: invalid chain id %q\n", chainStr)
+			return 2
+		}
+	}
+	if rpcURL == "" {
+		rpcURL = defaultRPCURL
+		if v, ok := d.lookup("BASE_RPC_URL"); ok && v != "" {
+			rpcURL = v
+		}
+	}
+
+	idCtx, cancel := context.WithTimeout(ctx, initChainTimeout)
+	owner, bound, err := d.identity(idCtx, chainID, rpcURL, agentID)
+	cancel()
+	if err != nil {
+		fmt.Fprintf(d.errOut, "opensouk-signer init: could not check the identity on chain %d: %v (RPC %s).%s\n", chainID, err, rpcURL, sepoliaHint(chainID))
+		return 1
+	}
+	if addr != owner && (bound == (common.Address{}) || addr != bound) {
+		fmt.Fprintf(d.errOut, "opensouk-signer init: key %s is neither the owner nor the bound wallet of agent %s on chain %d (owner %s, read from %s). Use the owner's key, or bind this wallet to the agent first with the sign_agent_wallet_set tool.%s\n", addr.Hex(), agentID, chainID, owner.Hex(), rpcURL, sepoliaHint(chainID))
+		return 1
+	}
 	return 0
 }
 

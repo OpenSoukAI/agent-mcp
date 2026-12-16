@@ -11,6 +11,7 @@ import (
 // environment at boot so the model cannot talk its way past them.
 type spendPolicy struct {
 	maxPerTx  *big.Int        // nil = no cap
+	maxPerDay *big.Int        // nil = no cap; enforced by reserve
 	merchants map[string]bool // empty = any merchant
 	// the only merchants setup_rewards_wallet may send a transaction for. Empty = none
 	rewardsMerchants map[string]bool
@@ -18,16 +19,20 @@ type spendPolicy struct {
 
 var signerSpendPolicy spendPolicy
 
-// spendPolicyFromEnv parses MAX_PAYMENT_PER_TX (USDC base units), MERCHANT_ALLOWLIST and
-// REWARDS_MERCHANT_IDS (comma-separated decimal merchant ids).
+// spendPolicyFromEnv parses MAX_PAYMENT_PER_TX and MAX_PAYMENT_PER_DAY (USDC base units),
+// MERCHANT_ALLOWLIST and REWARDS_MERCHANT_IDS (comma-separated decimal merchant ids).
 func spendPolicyFromEnv() (spendPolicy, error) {
 	var p spendPolicy
-	if v := strings.TrimSpace(os.Getenv("MAX_PAYMENT_PER_TX")); v != "" {
+	for name, dst := range map[string]**big.Int{"MAX_PAYMENT_PER_TX": &p.maxPerTx, "MAX_PAYMENT_PER_DAY": &p.maxPerDay} {
+		v := strings.TrimSpace(os.Getenv(name))
+		if v == "" {
+			continue
+		}
 		n, ok := new(big.Int).SetString(v, 10)
 		if !ok || n.Sign() < 0 {
-			return p, fmt.Errorf("MAX_PAYMENT_PER_TX %q: want a non-negative integer in USDC base units", v)
+			return p, fmt.Errorf("%s %q: want a non-negative integer in USDC base units", name, v)
 		}
-		p.maxPerTx = n
+		*dst = n
 	}
 	if v := strings.TrimSpace(os.Getenv("MERCHANT_ALLOWLIST")); v != "" {
 		p.merchants = map[string]bool{}
