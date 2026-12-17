@@ -173,6 +173,9 @@ func loadKeystore(ctx context.Context, getenv func(string) string, newKMS func(c
 		if wallets == "" {
 			return nil, nil, fmt.Errorf("SIGNER_BACKEND=%s needs AGENT_WALLETS (comma-separated agentId:%s, '*' for the fallback)", backend, walletRefName[backend])
 		}
+		if err := refuseRawKeys(wallets); err != nil {
+			return nil, nil, err
+		}
 		switch backend {
 		case "turnkey":
 			return turnkeyKeystore(ctx, getenv, wallets)

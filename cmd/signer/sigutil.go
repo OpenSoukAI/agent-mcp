@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"regexp"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -51,6 +52,28 @@ func checkSig65(sig []byte, digest [32]byte, want common.Address) ([]byte, error
 // reference for its key (a KMS key id, a Turnkey address, a Privy wallet id).
 type walletRef struct{ agentID, ref string }
 
+// rawKeyInEntry finds a private key put in AGENT_WALLETS by mistake, also one with digits missing.
+// The longest run of hex digits in a real key reference is an address's 40.
+var rawKeyInEntry = regexp.MustCompile(`[0-9a-fA-F]{41}`)
+
+// refuseRawKeys runs before any backend opens: later errors print the entry, and some backends
+// send it to their provider.
+func refuseRawKeys(wallets string) error {
+	for i, entry := range strings.Split(wallets, ",") {
+		if rawKeyInEntry.MatchString(entry) {
+			return fmt.Errorf("AGENT_WALLETS entry %d looks like it contains a private key: it takes agentId:keyRef, and a raw key goes in AGENT_KEYS with SIGNER_BACKEND=local", i+1)
+		}
+	}
+	return nil
+}
+
+// isAgentID accepts the canonical decimal form only: tools look keys up by exact string, so "007"
+// would never match agent 7 and every call would silently sign with the fallback key.
+func isAgentID(id string) bool {
+	n, ok := new(big.Int).SetString(id, 10)
+	return ok && n.Sign() >= 0 && n.String() == id
+}
+
 // parseWalletList parses AGENT_WALLETS, comma-separated agentId:ref.
 func parseWalletList(wallets string) ([]walletRef, error) {
 	var out []walletRef
@@ -66,12 +89,8 @@ func parseWalletList(wallets string) ([]walletRef, error) {
 		if ref == "" {
 			return nil, fmt.Errorf("AGENT_WALLETS entry %q has no key id (want agentId:keyRef)", entry)
 		}
-		if id != "*" {
-			// Canonical form only: tools look keys up by exact string, so "007" would never match
-			// agent 7 and every call would silently sign with the * key.
-			if n, ok := new(big.Int).SetString(id, 10); !ok || n.Sign() < 0 || n.String() != id {
-				return nil, fmt.Errorf("AGENT_WALLETS entry %q: agent id must be a decimal number without sign or leading zeros, or *", entry)
-			}
+		if id != "*" && !isAgentID(id) {
+			return nil, fmt.Errorf("AGENT_WALLETS entry %q: agent id must be a decimal number without sign or leading zeros, or *", entry)
 		}
 		if seen[id] {
 			return nil, fmt.Errorf("AGENT_WALLETS duplicate agent id %s", id)
