@@ -27,6 +27,16 @@ func runInitNew(ctx context.Context, d initDeps, keychain bool) int {
 		fmt.Fprintln(d.errOut, "opensouk-signer init: --new with --keychain is not supported yet")
 		return 2
 	}
+	envPath, err := envFilePath(d.lookup, d.home)
+	if err != nil {
+		fmt.Fprintf(d.errOut, "opensouk-signer init: %v\n", err)
+		return 1
+	}
+	unlock, ok := lockInit(d, envPath)
+	if !ok {
+		return 1
+	}
+	defer unlock()
 	path, existing, entries, ok := readInitEnvFile(d)
 	if !ok {
 		return 1

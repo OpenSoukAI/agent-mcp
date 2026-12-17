@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func newDeps(t *testing.T) (d initDeps, out, errOut *bytes.Buffer, path string) {
@@ -181,6 +184,95 @@ func TestDefaultNewKey(t *testing.T) {
 	for _, k := range []string{a, b} {
 		if _, _, err := parseAgentKey(k); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestRunInitNew_ConcurrentRunsKeepOneWallet(t *testing.T) {
+	for i := 0; i < 30; i++ {
+		base, _, _, path := newDeps(t)
+		base.newKey = generateKeyHex
+		const n = 4
+		outs := make([]*bytes.Buffer, n)
+		codes := make([]int, n)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for j := 0; j < n; j++ {
+			d := base
+			outs[j], d.out, d.errOut = &bytes.Buffer{}, &bytes.Buffer{}, &bytes.Buffer{}
+			outs[j] = d.out.(*bytes.Buffer)
+			wg.Add(1)
+			go func(j int, d initDeps) {
+				defer wg.Done()
+				<-start
+				codes[j] = runInit(context.Background(), []string{"--new"}, d)
+			}(j, d)
+		}
+		close(start)
+		wg.Wait()
+		raw, _ := os.ReadFile(path)
+		_, addr, err := parseAgentKey(strings.TrimSpace(strings.TrimPrefix(string(raw), "AGENT_PRIVATE_KEY=")))
+		if err != nil {
+			t.Fatalf("run %d: file = %q", i, raw)
+		}
+		created := 0
+		for j := 0; j < n; j++ {
+			if codes[j] != 0 {
+				t.Fatalf("run %d: exit %d", i, codes[j])
+			}
+			if strings.Contains(outs[j].String(), "created a new wallet") {
+				created++
+			}
+			if !strings.Contains(outs[j].String(), addr.Hex()) {
+				t.Fatalf("run %d: output %q lacks stored address %s", i, outs[j], addr.Hex())
+			}
+		}
+		if created != 1 {
+			t.Fatalf("run %d: %d runs printed created", i, created)
+		}
+	}
+}
+
+func TestRunInitNew_StuckLock(t *testing.T) {
+	old := initLockWait
+	initLockWait = 150 * time.Millisecond
+	defer func() { initLockWait = old }()
+	d, out, errOut, path := newDeps(t)
+	lock := path + ".lock"
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := runInit(context.Background(), []string{"--new"}, d); code != 1 {
+		t.Fatalf("exit = %d", code)
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("env file created")
+	}
+	if _, err := os.Stat(lock); err != nil {
+		t.Fatal("foreign lock removed")
+	}
+	if !strings.Contains(errOut.String(), lock) || out.Len() != 0 {
+		t.Fatalf("stderr = %q stdout = %q", errOut, out)
+	}
+}
+
+func TestRunInitNew_NoLockLeftBehind(t *testing.T) {
+	cases := map[string]string{
+		"created": "",
+		"already": "AGENT_PRIVATE_KEY=" + testKeyHex + "\n",
+		"refused": "AGENT_PRIVATE_KEY=0xnotakey\n",
+	}
+	for name, body := range cases {
+		d, _, _, path := newDeps(t)
+		if body != "" {
+			writeTestEnv(t, path, body)
+		}
+		runInit(context.Background(), []string{"--new"}, d)
+		if _, err := os.Stat(path + ".lock"); err == nil {
+			t.Fatalf("%s: lock file left behind", name)
 		}
 	}
 }
