@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -362,13 +363,17 @@ func TestRunInit_ExistingKeyNeedsForce(t *testing.T) {
 // initKeychain stores what keychainWrite is given unless dropWrites is set, which models
 // security -i exiting 0 after a failed add.
 type initKeychain struct {
+	mu         sync.Mutex
 	items      map[string]string
 	writes     int
 	dropWrites bool
 	readErr    error
+	onWrite    func(account string) // runs before the write
 }
 
 func (k *initKeychain) read(_ context.Context, a string) (string, bool, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
 	if k.readErr != nil {
 		return "", false, k.readErr
 	}
@@ -377,6 +382,11 @@ func (k *initKeychain) read(_ context.Context, a string) (string, bool, error) {
 }
 
 func (k *initKeychain) write(_ context.Context, a, v string) error {
+	if k.onWrite != nil {
+		k.onWrite(a)
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
 	k.writes++
 	if !k.dropWrites {
 		k.items[a] = v

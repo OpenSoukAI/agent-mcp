@@ -94,17 +94,26 @@ func envFilePath(lookup func(string) (string, bool), home func() (string, error)
 	return filepath.Join(dir, defaultEnvFile), nil
 }
 
+// resolveEnvLink returns the target of a symlinked env file, and any other path unchanged. A
+// symlink is a supported setup: writing to its target keeps the link and the secret's chosen
+// location.
+func resolveEnvLink(path string) (string, error) {
+	fi, err := os.Lstat(path)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		return path, nil
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", fmt.Errorf("%s is a symlink to a missing target: create the target or remove the link", path)
+	}
+	return resolved, nil
+}
+
 // writeEnvFileAtomic writes data to path with mode 0600, creating the directory with 0700. The
 // rename keeps a failed write from leaving a half-written key file.
 func writeEnvFileAtomic(path string, data []byte) (err error) {
-	// A symlinked env file is a supported setup: write to the link's target so the link and the
-	// secret's chosen location survive.
-	if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-		resolved, rerr := filepath.EvalSymlinks(path)
-		if rerr != nil {
-			return fmt.Errorf("%s is a symlink to a missing target: create the target or remove the link", path)
-		}
-		path = resolved
+	if path, err = resolveEnvLink(path); err != nil {
+		return err
 	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {

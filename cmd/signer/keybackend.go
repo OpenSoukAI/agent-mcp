@@ -10,6 +10,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/signer/core/apitypes"
@@ -121,7 +122,7 @@ func parseKeystore(agentKeys, agentPrivKey string) (*keystore, error) {
 			if id == "" {
 				return nil, fmt.Errorf("AGENT_KEYS entry %q has empty agentId", entry)
 			}
-			key, err := crypto.HexToECDSA(strings.TrimPrefix(strings.TrimSpace(keyHex), "0x"))
+			key, err := crypto.HexToECDSA(bareKeyHex(keyHex))
 			if err != nil {
 				return nil, fmt.Errorf("AGENT_KEYS agent %s: invalid key: %w", id, err)
 			}
@@ -132,7 +133,7 @@ func parseKeystore(agentKeys, agentPrivKey string) (*keystore, error) {
 		}
 	}
 	if agentPrivKey != "" {
-		key, err := crypto.HexToECDSA(strings.TrimPrefix(agentPrivKey, "0x"))
+		key, err := crypto.HexToECDSA(bareKeyHex(agentPrivKey))
 		if err != nil {
 			return nil, fmt.Errorf("AGENT_PRIVATE_KEY: invalid key: %w", err)
 		}
@@ -142,6 +143,16 @@ func parseKeystore(agentKeys, agentPrivKey string) (*keystore, error) {
 		return nil, errors.New("no signing keys configured: set AGENT_KEYS or AGENT_PRIVATE_KEY in ~/.config/opensouk/signer.env, the macOS Keychain or the MCP client's config")
 	}
 	return ks, nil
+}
+
+// bareKeyHex strips what parseAgentKey also accepts around a key, so a key init reports as set up
+// also loads at boot.
+func bareKeyHex(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && strings.EqualFold(s[:2], "0x") {
+		s = s[2:]
+	}
+	return s
 }
 
 // KeyFor returns the signer for agentID: exact match first, then the fallback.
@@ -178,3 +189,12 @@ func (ks *keystore) holds(addr common.Address) bool {
 
 // signerKeys is initialized once in main() before the server starts.
 var signerKeys *keystore
+
+// generateKeyHex creates a secp256k1 key as 0x plus 64 hex characters, keeping leading zeros.
+func generateKeyHex() (string, error) {
+	k, err := crypto.GenerateKey()
+	if err != nil {
+		return "", err
+	}
+	return hexutil.Encode(crypto.FromECDSA(k)), nil
+}
