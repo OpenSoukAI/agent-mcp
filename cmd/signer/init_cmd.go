@@ -33,6 +33,7 @@ type initDeps struct {
 	identity      func(ctx context.Context, chainID int64, rpcURL string, agentID *big.Int) (owner, bound common.Address, err error)
 	keychainWrite func(ctx context.Context, account, value string) error
 	keychainRead  func(ctx context.Context, account string) (value string, found bool, err error)
+	newKey        func() (string, error)
 }
 
 const defaultRPCURL = "https://mainnet.base.org"
@@ -121,6 +122,7 @@ func defaultInitDeps() initDeps {
 		identity:      realIdentity,
 		keychainWrite: keychainWriteSecurity,
 		keychainRead:  securityRead,
+		newKey:        defaultNewKey,
 	}
 }
 
@@ -133,8 +135,9 @@ func runInit(ctx context.Context, args []string, d initDeps) int {
 	rpcFlag := fs.String("rpc-url", "", "JSON-RPC URL")
 	keychainFlag := fs.Bool("keychain", false, "store the key in the macOS Keychain")
 	forceFlag := fs.Bool("force", false, "overwrite an existing key")
+	newFlag := fs.Bool("new", false, "create a new wallet; needs no terminal")
 	fs.Usage = func() {
-		fmt.Fprintln(d.errOut, "usage: opensouk-signer init [--agent-id N] [--chain-id N] [--rpc-url URL] [--keychain] [--force]")
+		fmt.Fprintln(d.errOut, "usage: opensouk-signer init [--new] [--agent-id N] [--chain-id N] [--rpc-url URL] [--keychain] [--force]")
 		fmt.Fprintln(d.errOut, "The private key is asked for with hidden input; never pass it as an argument.")
 		fs.PrintDefaults()
 	}
@@ -158,6 +161,15 @@ func runInit(ctx context.Context, args []string, d initDeps) int {
 	if *keychainFlag && d.goos != "darwin" {
 		fmt.Fprintln(d.errOut, "opensouk-signer init: --keychain is macOS only")
 		return 2
+	}
+	if *newFlag {
+		given := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+		if given["force"] || given["agent-id"] {
+			fmt.Fprintln(d.errOut, "opensouk-signer init: --new cannot be combined with --force or --agent-id")
+			return 2
+		}
+		return runInitNew(ctx, d, *keychainFlag)
 	}
 	if !d.isTerminal() {
 		fmt.Fprintln(d.errOut, "opensouk-signer init: stdin is not a terminal; run this in your own terminal")

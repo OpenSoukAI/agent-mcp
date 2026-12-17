@@ -214,7 +214,7 @@ the signer refuses to start and says so.
 
 ### Store the key: `opensouk-signer init`
 
-In your own terminal (it refuses to run without one), let the signer write the key for you:
+In your own terminal (without `--new` it refuses to run without one), let the signer write the key for you:
 
 ```bash
 npx -y @opensouk/signer init
@@ -229,6 +229,7 @@ one, and your agent can create one later with `register_identity`.
 
 | Flag | Default | |
 |---|---|---|
+| `--new` | off | create a new wallet instead of asking for a key; works without a terminal, so your agent can run it. An existing key is left alone |
 | `--agent-id` | asked for | the ERC-8004 agent id the key must control |
 | `--chain-id` | `8453` | chain to check against |
 | `--rpc-url` | `https://mainnet.base.org` | JSON-RPC endpoint for that check |

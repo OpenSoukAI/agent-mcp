@@ -10,6 +10,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/signer/core/apitypes"
@@ -178,3 +179,12 @@ func (ks *keystore) holds(addr common.Address) bool {
 
 // signerKeys is initialized once in main() before the server starts.
 var signerKeys *keystore
+
+// generateKeyHex creates a secp256k1 key as 0x plus 64 hex characters, keeping leading zeros.
+func generateKeyHex() (string, error) {
+	k, err := crypto.GenerateKey()
+	if err != nil {
+		return "", err
+	}
+	return hexutil.Encode(crypto.FromECDSA(k)), nil
+}
