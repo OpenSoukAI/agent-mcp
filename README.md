@@ -245,6 +245,10 @@ counts as no key.
 With `--keychain`, an empty or placeholder `AGENT_PRIVATE_KEY` line in that file is removed. If the
 file holds a real key, `init` stops, even with `--force`: the file's key would win over the Keychain.
 
+`init --new --keychain` creates the wallet straight into the Keychain. `--new` refuses, and writes
+nothing, when another setup exists: a key or `AGENT_KEYS` or a non-`local` `SIGNER_BACKEND` in the
+environment, the env file or (on a Mac) the Keychain. An existing key is reported as already set up.
+
 ### Settings file: `~/.config/opensouk/signer.env`
 
 At startup the signer reads `KEY=value` lines from `~/.config/opensouk/signer.env`, or from the

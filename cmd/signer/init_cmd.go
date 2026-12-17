@@ -122,7 +122,7 @@ func defaultInitDeps() initDeps {
 		identity:      realIdentity,
 		keychainWrite: keychainWriteSecurity,
 		keychainRead:  securityRead,
-		newKey:        defaultNewKey,
+		newKey:        generateKeyHex,
 	}
 }
 
@@ -245,17 +245,7 @@ func runInit(ctx context.Context, args []string, d initDeps) int {
 				return 1
 			}
 		}
-		if err := d.keychainWrite(ctx, "AGENT_PRIVATE_KEY", hexKey); err != nil {
-			fmt.Fprintf(d.errOut, "opensouk-signer init: could not write to the Keychain: %v\n", err)
-			return 1
-		}
-		got, found, err := d.keychainRead(ctx, "AGENT_PRIVATE_KEY")
-		if err != nil {
-			fmt.Fprintf(d.errOut, "opensouk-signer init: the Keychain did not store the key: %v\n", err)
-			return 1
-		}
-		if !found || got != hexKey {
-			fmt.Fprintln(d.errOut, "opensouk-signer init: the Keychain did not store the key")
+		if !storeKeychainKey(ctx, d, hexKey) {
 			return 1
 		}
 		if envPlaceholder {
@@ -290,6 +280,25 @@ func runInit(ctx context.Context, args []string, d initDeps) int {
 	warnAgentKeys(d, path, entries, agentID)
 	printInitNext(d, addr, agentID)
 	return 0
+}
+
+// storeKeychainKey writes hexKey to the Keychain and reads it back. On failure it has already
+// reported the error.
+func storeKeychainKey(ctx context.Context, d initDeps, hexKey string) bool {
+	if err := d.keychainWrite(ctx, "AGENT_PRIVATE_KEY", hexKey); err != nil {
+		fmt.Fprintf(d.errOut, "opensouk-signer init: could not write to the Keychain: %v\n", err)
+		return false
+	}
+	got, found, err := d.keychainRead(ctx, "AGENT_PRIVATE_KEY")
+	if err != nil {
+		fmt.Fprintf(d.errOut, "opensouk-signer init: the Keychain did not store the key: %v\n", err)
+		return false
+	}
+	if !found || got != hexKey {
+		fmt.Fprintln(d.errOut, "opensouk-signer init: the Keychain did not store the key")
+		return false
+	}
+	return true
 }
 
 // checkInitIdentity checks that addr owns agentID or is its bound wallet. It returns init's exit

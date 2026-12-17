@@ -3,12 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ethereum/go-ethereum/common"
 )
 
 func newDeps(t *testing.T) (d initDeps, out, errOut *bytes.Buffer, path string) {
@@ -17,7 +21,10 @@ func newDeps(t *testing.T) (d initDeps, out, errOut *bytes.Buffer, path string) 
 	d.isTerminal = func() bool { return false }
 	d.readSecret = func(string) (string, error) { t.Fatal("readSecret called"); return "", nil }
 	d.readLine = func(string) (string, error) { t.Fatal("readLine called"); return "", nil }
-	d.identity = nil
+	d.identity = func(context.Context, int64, string, *big.Int) (common.Address, common.Address, error) {
+		t.Fatal("identity called")
+		return common.Address{}, common.Address{}, nil
+	}
 	d.newKey = func() (string, error) { return "0x" + testKeyHex, nil }
 	return
 }
@@ -132,28 +139,10 @@ func TestRunInitNew_AcceptsChainFlags(t *testing.T) {
 	}
 }
 
-func TestRunInitNew_KeychainNotSupported(t *testing.T) {
-	d, out, errOut, path := newDeps(t)
-	d.goos = "darwin"
-	if code := runInit(context.Background(), []string{"--new", "--keychain"}, d); code != 2 {
-		t.Fatalf("exit = %d", code)
-	}
-	if _, err := os.Stat(path); err == nil || out.Len() != 0 {
-		t.Fatalf("wrote something: %q", out)
-	}
-	if !strings.Contains(errOut.String(), "--new with --keychain is not supported yet") {
-		t.Fatalf("stderr = %q", errOut)
-	}
-}
-
 // A write that does not land as created must not report success.
 func TestRunInitNew_ReadBackMismatchFails(t *testing.T) {
 	d, out, errOut, path := newDeps(t)
 	other := strings.Repeat("1", 64)
-	d.newKey = func() (string, error) {
-		// Swap the file for another key between the write and the read-back.
-		return "0x" + testKeyHex, nil
-	}
 	d.lookup = func(k string) (string, bool) {
 		if k == "SIGNER_ENV_FILE" {
 			if b, err := os.ReadFile(path); err == nil && strings.Contains(string(b), testKeyHex) {
@@ -275,4 +264,240 @@ func TestRunInitNew_NoLockLeftBehind(t *testing.T) {
 			t.Fatalf("%s: lock file left behind", name)
 		}
 	}
+}
+
+func newMacDeps(t *testing.T) (d initDeps, kc *initKeychain, out, errOut *bytes.Buffer, path string) {
+	t.Helper()
+	d, kc, out, errOut, path = macDeps(t)
+	d.isTerminal = func() bool { return false }
+	d.readSecret = func(string) (string, error) { t.Fatal("readSecret called"); return "", nil }
+	d.readLine = func(string) (string, error) { t.Fatal("readLine called"); return "", nil }
+	d.identity = func(context.Context, int64, string, *big.Int) (common.Address, common.Address, error) {
+		t.Fatal("identity called")
+		return common.Address{}, common.Address{}, nil
+	}
+	d.newKey = func() (string, error) { return "0x" + testKeyHex, nil }
+	return
+}
+
+func withEnv(d *initDeps, env map[string]string) {
+	base := d.lookup
+	d.lookup = func(k string) (string, bool) {
+		if v, ok := env[k]; ok {
+			return v, true
+		}
+		return base(k)
+	}
+}
+
+func TestRunInitNew_ProcessEnvWins(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"AGENT_PRIVATE_KEY": {"AGENT_PRIVATE_KEY": "0x" + testKeyHex},
+		"AGENT_KEYS":        {"AGENT_KEYS": "7:0x" + testKeyHex},
+		"SIGNER_BACKEND":    {"SIGNER_BACKEND": "turnkey"},
+	} {
+		d, out, errOut, path := newDeps(t)
+		d.newKey = func() (string, error) { t.Fatal("newKey called"); return "", nil }
+		withEnv(&d, env)
+		if code := runInit(context.Background(), []string{"--new"}, d); code != 1 {
+			t.Fatalf("%s: exit = %d", name, code)
+		}
+		want := "opensouk-signer init: " + name + " is set in this environment; nothing changed\n"
+		if errOut.String() != want || out.Len() != 0 {
+			t.Fatalf("%s: stderr = %q stdout = %q", name, errOut, out)
+		}
+		if _, err := os.Stat(filepath.Dir(path)); err == nil {
+			t.Fatalf("%s: wrote something", name)
+		}
+	}
+	d, _, errOut, _ := newDeps(t)
+	withEnv(&d, map[string]string{"SIGNER_BACKEND": "local", "AGENT_KEYS": "", "AGENT_PRIVATE_KEY": "${AGENT_PRIVATE_KEY}"})
+	if code := runInit(context.Background(), []string{"--new"}, d); code != 0 {
+		t.Fatalf("local backend: exit = %d %q", code, errOut)
+	}
+}
+
+func TestRunInitNew_RefusesOtherSetups(t *testing.T) {
+	for name, body := range map[string]string{
+		"AGENT_KEYS":     "AGENT_KEYS=7:0x" + testKeyHex + "\n",
+		"SIGNER_BACKEND": "SIGNER_BACKEND=turnkey\n",
+	} {
+		d, out, errOut, path := newDeps(t)
+		d.newKey = func() (string, error) { t.Fatal("newKey called"); return "", nil }
+		writeTestEnv(t, path, body)
+		if code := runInit(context.Background(), []string{"--new"}, d); code != 1 {
+			t.Fatalf("%s: exit = %d", name, code)
+		}
+		if got, _ := os.ReadFile(path); string(got) != body {
+			t.Fatalf("%s: file changed: %q", name, got)
+		}
+		if want := "opensouk-signer init: " + path + " already sets " + name + "; nothing changed\n"; errOut.String() != want {
+			t.Fatalf("%s: stderr = %q", name, errOut)
+		}
+		noKeyLeak(t, out, errOut)
+	}
+	d, _, errOut, path := newDeps(t)
+	writeTestEnv(t, path, "SIGNER_BACKEND=local\n")
+	if code := runInit(context.Background(), []string{"--new"}, d); code != 0 {
+		t.Fatalf("local: exit = %d %q", code, errOut)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "SIGNER_BACKEND=local\nAGENT_PRIVATE_KEY=0x"+testKeyHex+"\n" {
+		t.Fatalf("file = %q", got)
+	}
+}
+
+func TestRunInitNew_MacKeychainKeyNotHidden(t *testing.T) {
+	d, kc, out, errOut, path := newMacDeps(t)
+	d.newKey = func() (string, error) { t.Fatal("newKey called"); return "", nil }
+	kc.items["AGENT_PRIVATE_KEY"] = "0x" + testKeyHex
+	if code := runInit(context.Background(), []string{"--new"}, d); code != 0 {
+		t.Fatalf("exit = %d %q", code, errOut)
+	}
+	want := "wallet already set up: " + testKeyAddr(t) + " (key in the macOS Keychain); nothing changed\n"
+	if out.String() != want {
+		t.Fatalf("stdout = %q", out)
+	}
+	if _, err := os.Stat(path); err == nil || kc.writes != 0 {
+		t.Fatalf("wrote something: writes = %d", kc.writes)
+	}
+	noKeyLeak(t, out, errOut)
+}
+
+func TestRunInitNew_MacKeychainAgentKeysRefuses(t *testing.T) {
+	d, kc, out, errOut, path := newMacDeps(t)
+	d.newKey = func() (string, error) { t.Fatal("newKey called"); return "", nil }
+	kc.items["AGENT_KEYS"] = "7:0x" + testKeyHex
+	if code := runInit(context.Background(), []string{"--new"}, d); code != 1 {
+		t.Fatalf("exit = %d", code)
+	}
+	if !strings.Contains(errOut.String(), "AGENT_KEYS") || kc.writes != 0 {
+		t.Fatalf("stderr = %q", errOut)
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("env file written")
+	}
+	noKeyLeak(t, out, errOut)
+}
+
+func TestRunInitNew_MacKeychainReadError(t *testing.T) {
+	for _, args := range [][]string{{"--new"}, {"--new", "--keychain"}} {
+		d, kc, out, _, path := newMacDeps(t)
+		d.newKey = func() (string, error) { t.Fatal("newKey called"); return "", nil }
+		kc.readErr = errors.New("locked")
+		if code := runInit(context.Background(), args, d); code != 1 {
+			t.Fatalf("%v: exit = %d", args, code)
+		}
+		if _, err := os.Stat(path); err == nil || kc.writes != 0 || out.Len() != 0 {
+			t.Fatalf("%v: wrote something", args)
+		}
+	}
+}
+
+func TestRunInitNew_KeychainStores(t *testing.T) {
+	d, kc, out, errOut, path := newMacDeps(t)
+	if code := runInit(context.Background(), []string{"--new", "--keychain"}, d); code != 0 {
+		t.Fatalf("exit = %d %q", code, errOut)
+	}
+	if kc.items["AGENT_PRIVATE_KEY"] != "0x"+testKeyHex || len(kc.items) != 1 {
+		t.Fatalf("keychain = %d items", len(kc.items))
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("env file written")
+	}
+	lines := strings.Split(out.String(), "\n")
+	if lines[0] != "created a new wallet: "+testKeyAddr(t) || lines[1] != "stored AGENT_PRIVATE_KEY in the macOS Keychain (service opensouk-signer)" {
+		t.Fatalf("stdout = %q", out)
+	}
+	noKeyLeak(t, out, errOut)
+	if _, err := os.Stat(path + ".lock"); err == nil {
+		t.Fatal("lock left behind")
+	}
+}
+
+func TestRunInitNew_KeychainDropsWrite(t *testing.T) {
+	d, kc, out, errOut, _ := newMacDeps(t)
+	kc.dropWrites = true
+	if code := runInit(context.Background(), []string{"--new", "--keychain"}, d); code != 1 {
+		t.Fatalf("exit = %d", code)
+	}
+	if strings.Contains(out.String(), "created") || !strings.Contains(errOut.String(), "the Keychain did not store the key") {
+		t.Fatalf("stdout = %q stderr = %q", out, errOut)
+	}
+	noKeyLeak(t, out, errOut)
+}
+
+func TestRunInitNew_KeychainFlagEnvFileKeyWins(t *testing.T) {
+	d, kc, out, errOut, path := newMacDeps(t)
+	d.newKey = func() (string, error) { t.Fatal("newKey called"); return "", nil }
+	body := "AGENT_PRIVATE_KEY=" + testKeyHex + "\n"
+	writeTestEnv(t, path, body)
+	if code := runInit(context.Background(), []string{"--new", "--keychain"}, d); code != 0 {
+		t.Fatalf("exit = %d %q", code, errOut)
+	}
+	if got, _ := os.ReadFile(path); string(got) != body || kc.writes != 0 || len(kc.items) != 0 {
+		t.Fatalf("something written: %q", got)
+	}
+	if !strings.Contains(out.String(), "wallet already set up: "+testKeyAddr(t)) {
+		t.Fatalf("stdout = %q", out)
+	}
+	noKeyLeak(t, out, errOut)
+}
+
+func TestRunInitNew_KeychainRemovesEnvPlaceholder(t *testing.T) {
+	for _, line := range []string{"AGENT_PRIVATE_KEY=" + keyPlaceholder, "AGENT_PRIVATE_KEY="} {
+		d, kc, _, errOut, path := newMacDeps(t)
+		writeTestEnv(t, path, "MAX_PAYMENT_PER_TX=1000000\n"+line+"\n")
+		if code := runInit(context.Background(), []string{"--new", "--keychain"}, d); code != 0 {
+			t.Fatalf("%q: exit = %d %q", line, code, errOut)
+		}
+		if got, _ := os.ReadFile(path); string(got) != "MAX_PAYMENT_PER_TX=1000000\n" {
+			t.Fatalf("%q: file = %q", line, got)
+		}
+		if kc.items["AGENT_PRIVATE_KEY"] != "0x"+testKeyHex {
+			t.Fatalf("%q: not stored", line)
+		}
+	}
+}
+
+func TestRunInitNew_KeychainEmptyOrPlaceholderCountsAsNone(t *testing.T) {
+	for _, v := range []string{"", keyPlaceholder} {
+		d, kc, _, errOut, _ := newMacDeps(t)
+		kc.items["AGENT_PRIVATE_KEY"] = v
+		if code := runInit(context.Background(), []string{"--new", "--keychain"}, d); code != 0 {
+			t.Fatalf("%q: exit = %d %q", v, code, errOut)
+		}
+		if kc.items["AGENT_PRIVATE_KEY"] != "0x"+testKeyHex {
+			t.Fatalf("%q: not replaced", v)
+		}
+	}
+}
+
+func TestRunInitNew_KeychainInvalidKey(t *testing.T) {
+	d, kc, out, errOut, path := newMacDeps(t)
+	d.newKey = func() (string, error) { t.Fatal("newKey called"); return "", nil }
+	kc.items["AGENT_PRIVATE_KEY"] = "0xnotakeyatall"
+	if code := runInit(context.Background(), []string{"--new", "--keychain"}, d); code != 1 {
+		t.Fatalf("exit = %d", code)
+	}
+	if s := out.String() + errOut.String(); strings.Contains(s, "notakeyatall") || strings.Contains(s, "--force") {
+		t.Fatalf("output = %q", s)
+	}
+	if _, err := os.Stat(path); err == nil || kc.writes != 0 || kc.items["AGENT_PRIVATE_KEY"] != "0xnotakeyatall" {
+		t.Fatal("something written")
+	}
+}
+
+func TestRunInitNew_OpenEnvFileNotesChmod(t *testing.T) {
+	d, out, errOut, path := newDeps(t)
+	writeTestEnv(t, path, "AGENT_PRIVATE_KEY="+testKeyHex+"\n")
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := runInit(context.Background(), []string{"--new"}, d); code != 0 {
+		t.Fatalf("exit = %d %q", code, errOut)
+	}
+	if !strings.Contains(out.String(), "wallet already set up") || !strings.Contains(errOut.String(), "chmod 600 "+path) {
+		t.Fatalf("stdout = %q stderr = %q", out, errOut)
+	}
+	noKeyLeak(t, out, errOut)
 }
