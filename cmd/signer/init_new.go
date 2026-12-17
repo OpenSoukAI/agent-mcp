@@ -6,8 +6,6 @@ import (
 	"io"
 	"os"
 	"strings"
-
-	"github.com/ethereum/go-ethereum/common"
 )
 
 // storedAgentKey finds AGENT_PRIVATE_KEY in env file entries. A missing, empty or placeholder
@@ -21,42 +19,29 @@ func storedAgentKey(entries [][2]string) (value string, found bool) {
 	return "", false
 }
 
-// runInitNew is `init --new`: create a key, store it in the env file or, with keychain, the macOS
-// Keychain, and print only the address. It never replaces or hides an existing setup: anything
-// that could already supply a key makes it stop and write nothing.
-func runInitNew(ctx context.Context, d initDeps, keychain bool) int {
+// checkExistingSetup looks for anything that could already supply a key. When it finds one, or
+// cannot tell, it has reported that and done is true with init's exit code. Otherwise it returns
+// the env file.
+func checkExistingSetup(ctx context.Context, d initDeps) (f initEnvFile, code int, done bool) {
 	// At boot a value in the process environment beats the env file and the Keychain.
-	for _, name := range []string{"AGENT_PRIVATE_KEY", "AGENT_KEYS", "SIGNER_BACKEND"} {
+	for _, name := range []string{"AGENT_PRIVATE_KEY", "AGENT_KEYS", "AGENT_WALLETS", "SIGNER_BACKEND"} {
 		v, ok := d.lookup(name)
 		if !hasValue(v, ok) || (name == "SIGNER_BACKEND" && isLocalBackend(v)) {
 			continue
 		}
-		fmt.Fprintf(d.errOut, "opensouk-signer init: %s is set in this environment; nothing changed\n", name)
-		return 1
+		fmt.Fprintf(d.errOut, "opensouk-signer init: %s is set in this environment; nothing changed. The signer may already have a wallet: ask the user, and do not unset it\n", name)
+		return f, 1, true
 	}
-	envPath, err := envFilePath(d.lookup, d.home)
-	if err != nil {
-		fmt.Fprintf(d.errOut, "opensouk-signer init: %v\n", err)
-		return 1
+	var ok bool
+	if f, ok = readInitEnvFile(d); !ok {
+		return f, 1, true
 	}
-	unlock, ok := lockInit(d, envPath)
-	if !ok {
-		return 1
-	}
-	defer unlock()
-	path, existing, entries, ok := readInitEnvFile(d)
-	if !ok {
-		return 1
-	}
-	envPlaceholder := false
-	for _, e := range entries {
+	for _, e := range f.entries {
 		switch {
-		case e[0] == "AGENT_KEYS" && strings.TrimSpace(e[1]) != "",
-			e[0] == "SIGNER_BACKEND" && strings.TrimSpace(e[1]) != "" && !isLocalBackend(e[1]):
-			fmt.Fprintf(d.errOut, "opensouk-signer init: %s already sets %s; nothing changed\n", path, e[0])
-			return 1
-		case e[0] == "AGENT_PRIVATE_KEY" && (e[1] == "" || e[1] == keyPlaceholder):
-			envPlaceholder = true
+		case (e[0] == "AGENT_KEYS" || e[0] == "AGENT_WALLETS") && strings.TrimSpace(e[1]) != "",
+			e[0] == "SIGNER_BACKEND" && !isLocalBackend(e[1]):
+			fmt.Fprintf(d.errOut, "opensouk-signer init: %s already sets %s; nothing changed\n", f.path, e[0])
+			return f, 1, true
 		}
 	}
 
@@ -66,113 +51,119 @@ func runInitNew(ctx context.Context, d initDeps, keychain bool) int {
 		keys, found, err := d.keychainRead(ctx, "AGENT_KEYS")
 		if err != nil {
 			fmt.Fprintf(d.errOut, "opensouk-signer init: could not check the Keychain: %v\n", err)
-			return 1
+			return f, 1, true
 		}
 		if found && strings.TrimSpace(keys) != "" {
 			fmt.Fprintf(d.errOut, "opensouk-signer init: the Keychain (service %s) already sets AGENT_KEYS; nothing changed\n", keychainService)
-			return 1
+			return f, 1, true
 		}
 		cur, found, err := d.keychainRead(ctx, "AGENT_PRIVATE_KEY")
 		if err != nil {
 			fmt.Fprintf(d.errOut, "opensouk-signer init: could not check the Keychain: %v\n", err)
-			return 1
+			return f, 1, true
 		}
 		if found && cur != "" && cur != keyPlaceholder {
 			kcKey = cur
 		}
 	}
 
-	if cur, found := storedAgentKey(entries); found {
-		if unexpandedRef.MatchString(cur) {
-			fmt.Fprintf(d.errOut, "opensouk-signer init: AGENT_PRIVATE_KEY in %s is an unexpanded reference, not a key; nothing changed. Fix that setting in the file, then run init --new again.\n", path)
-			return 1
+	if cur, found := storedAgentKey(f.entries); found {
+		wallet := walletOf(cur)
+		if wallet == "" {
+			why := "is not a valid key, but it may be a damaged copy of a real one"
+			if unexpandedRef.MatchString(cur) {
+				why = "is a reference that was not filled in, so it may point at an existing wallet"
+			}
+			refuseUnusableKey(d, f.path, why)
+			return f, 1, true
 		}
-		_, addr, err := parseAgentKey(cur)
-		if err != nil {
-			fmt.Fprintf(d.errOut, "opensouk-signer init: AGENT_PRIVATE_KEY in %s is not a valid key (%v); nothing changed. Fix or remove that line, then run init --new again.\n", path, err)
-			return 1
+		fmt.Fprintf(d.out, "wallet already set up: %s (key in %s); nothing changed\n", wallet, f.path)
+		if fi, err := os.Stat(f.path); err == nil && d.goos != "windows" && fi.Mode().Perm()&0o077 != 0 {
+			fmt.Fprintf(d.errOut, "opensouk-signer init: note: %s is open to other users and the signer refuses to start with it; run: chmod 600 %s\n", f.path, f.path)
 		}
-		fmt.Fprintf(d.out, "wallet already set up: %s (key in %s); nothing changed\n", addr.Hex(), path)
-		if fi, err := os.Stat(path); err == nil && d.goos != "windows" && fi.Mode().Perm()&0o077 != 0 {
-			fmt.Fprintf(d.errOut, "opensouk-signer init: note: %s is open to other users and the signer refuses to start with it; run: chmod 600 %s\n", path, path)
-		}
-		return 0
+		return f, 0, true
 	}
 	if kcKey != "" {
-		_, addr, err := parseAgentKey(kcKey)
-		if err != nil {
-			fmt.Fprintf(d.errOut, "opensouk-signer init: AGENT_PRIVATE_KEY in the Keychain (service %s) is not a valid key (%v); nothing changed. Fix or remove that item, then run init --new again.\n", keychainService, err)
-			return 1
+		wallet := walletOf(kcKey)
+		if wallet == "" {
+			refuseUnusableKey(d, fmt.Sprintf("the Keychain (service %s)", keychainService), "is not a valid key, but it may be a damaged copy of a real one")
+			return f, 1, true
 		}
-		fmt.Fprintf(d.out, "wallet already set up: %s (key in the macOS Keychain); nothing changed\n", addr.Hex())
-		return 0
+		fmt.Fprintf(d.out, "wallet already set up: %s (key in the macOS Keychain); nothing changed\n", wallet)
+		return f, 0, true
 	}
+	return f, 0, false
+}
 
+func refuseUnusableKey(d initDeps, where, why string) {
+	fmt.Fprintf(d.errOut, "opensouk-signer init: AGENT_PRIVATE_KEY in %s %s; nothing changed. The wallet's owner must correct it themselves. An agent must not open, print or delete it.\n", where, why)
+}
+
+// runInitNew is `init --new`: create a key, store it in the env file or, with keychain, the macOS
+// Keychain, and print only the address. It never replaces or hides an existing setup.
+func runInitNew(ctx context.Context, d initDeps, keychain bool) int {
+	// Checked once before locking, so a wallet is reported even where no lock can be created: an
+	// agent told of an error could create a second wallet elsewhere.
+	f, code, done := checkExistingSetup(ctx, d)
+	if done {
+		return code
+	}
+	return withInitLock(d, f.path, func(d initDeps) int { return createWallet(ctx, d, keychain) })
+}
+
+// createWallet does the work of runInitNew; the caller holds the lock.
+func createWallet(ctx context.Context, d initDeps, keychain bool) int {
+	f, code, done := checkExistingSetup(ctx, d)
+	if done {
+		return code
+	}
 	raw, err := d.newKey()
 	if err != nil {
 		fmt.Fprintln(d.errOut, "opensouk-signer init: could not create a key")
 		return 1
 	}
-	hexKey, _, err := parseAgentKey(raw)
+	hexKey, addr, err := parseAgentKey(raw)
 	if err != nil {
 		fmt.Fprintln(d.errOut, "opensouk-signer init: could not create a key")
 		return 1
 	}
-	var addr common.Address
+	where := f.path
 	if keychain {
 		if !storeKeychainKey(ctx, d, hexKey) {
 			return 1
 		}
-		_, addr, _ = parseAgentKey(hexKey)
-		if envPlaceholder {
-			if err := removeEnvLine(path, existing); err != nil {
-				fmt.Fprintf(d.errOut, "opensouk-signer init: warning: could not remove the empty AGENT_PRIVATE_KEY line from %s: %v\n", path, err)
-			}
+		if f.placeholder {
+			removeEnvPlaceholder(d, f)
 		}
+		where = fmt.Sprintf("the macOS Keychain (service %s)", keychainService)
 	} else {
-		merged, err := mergeEnvKey(existing, "AGENT_PRIVATE_KEY", hexKey, false)
+		merged, err := mergeEnvKey(f.data, "AGENT_PRIVATE_KEY", hexKey, false)
 		if err != nil {
 			fmt.Fprintf(d.errOut, "opensouk-signer init: %v\n", err)
 			return 1
 		}
-		if err := writeEnvFileAtomic(path, merged); err != nil {
-			fmt.Fprintf(d.errOut, "opensouk-signer init: could not write %s: %v\n", path, err)
+		if err := writeEnvFileAtomic(f.path, merged); err != nil {
+			fmt.Fprintf(d.errOut, "opensouk-signer init: could not write %s: %v\n", f.path, err)
 			return 1
 		}
-		if addr, ok = readBackKey(d, hexKey); !ok {
-			fmt.Fprintf(d.errOut, "opensouk-signer init: %s does not hold the new key after writing; check that file before using this wallet\n", path)
+		if !envFileHoldsKey(d, hexKey) {
+			fmt.Fprintf(d.errOut, "opensouk-signer init: %s does not hold the new key after writing, so no wallet was created. The owner should check that file themselves; an agent must not open or print it\n", f.path)
 			return 1
 		}
 	}
 	fmt.Fprintf(d.out, "created a new wallet: %s\n", addr.Hex())
-	if keychain {
-		fmt.Fprintf(d.out, "stored AGENT_PRIVATE_KEY in the macOS Keychain (service %s)\n", keychainService)
-	} else {
-		fmt.Fprintf(d.out, "stored AGENT_PRIVATE_KEY in %s\n", path)
-	}
-	fmt.Fprintln(d.out, "this is the only copy of the key: back it up, and keep only small amounts in this wallet")
+	fmt.Fprintf(d.out, "stored AGENT_PRIVATE_KEY in %s\n", where)
+	fmt.Fprintln(d.out, "this is the only copy of the key. The wallet's owner should back it up themselves; an agent must not open or print it. Keep only small amounts in this wallet")
 	fmt.Fprintln(d.out, "restart your MCP client so the signer picks it up")
 	return 0
 }
 
-// readBackKey reads the env file again and returns the address of the stored key, only when it is
-// the key that was written.
-func readBackKey(d initDeps, want string) (common.Address, bool) {
-	quiet := d
-	quiet.errOut = io.Discard
-	_, _, entries, ok := readInitEnvFile(quiet)
-	if !ok {
-		return common.Address{}, false
-	}
-	cur, found := storedAgentKey(entries)
-	if !found {
-		return common.Address{}, false
-	}
-	got, addr, err := parseAgentKey(cur)
-	if err != nil || got != want {
-		return common.Address{}, false
-	}
-	return addr, true
+// envFileHoldsKey reads the env file again and reports whether it holds the key that was written.
+func envFileHoldsKey(d initDeps, hexKey string) bool {
+	d.errOut = io.Discard
+	f, ok := readInitEnvFile(d)
+	cur, found := storedAgentKey(f.entries)
+	return ok && found && sameKey(cur, hexKey)
 }
 
 func isLocalBackend(v string) bool {

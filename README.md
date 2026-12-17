@@ -229,12 +229,12 @@ one, and your agent can create one later with `register_identity`.
 
 | Flag | Default | |
 |---|---|---|
-| `--new` | off | create a new wallet instead of asking for a key; works without a terminal, so your agent can run it. An existing key is left alone |
+| `--new` | off | create a new wallet instead of asking for a key; works without a terminal, so your agent can run it. It never replaces an existing setup, see below |
 | `--agent-id` | asked for | the ERC-8004 agent id the key must control |
 | `--chain-id` | `8453` | chain to check against |
 | `--rpc-url` | `https://mainnet.base.org` | JSON-RPC endpoint for that check |
 | `--keychain` | off | macOS only: store in the Keychain (service `opensouk-signer`) instead of the file |
-| `--force` | off | replace a key that is already set; without it `init` stops |
+| `--force` | off | replace a key that is already set, after saving a backup of it; without it `init` stops and names the stored wallet. Not with `--new` |
 
 `init` falls back to the `CHAIN_ID` and `BASE_RPC_URL` environment variables when the chain and RPC
 flags are absent.
@@ -242,12 +242,27 @@ flags are absent.
 The file is `SIGNER_ENV_FILE` if set. An empty value or the `REPLACE_WITH_AGENT_KEY` placeholder
 counts as no key.
 
+Before `--force` replaces a different key, it saves the old one and prints where. For the file, the
+whole old file goes to `<env file>.<address>.bak` (mode 600). For the Keychain, the old key goes to a
+second item with the account `AGENT_PRIVATE_KEY.<address>`. A value that is not a valid key is saved
+with `invalid` in place of the address. Earlier backups are never overwritten: the new one gets a
+number at the end. If the backup fails, nothing is replaced. A backup holds a private key, so treat
+it like one.
+
 With `--keychain`, an empty or placeholder `AGENT_PRIVATE_KEY` line in that file is removed. If the
 file holds a real key, `init` stops, even with `--force`: the file's key would win over the Keychain.
 
-`init --new --keychain` creates the wallet straight into the Keychain. `--new` refuses, and writes
-nothing, when another setup exists: a key or `AGENT_KEYS` or a non-`local` `SIGNER_BACKEND` in the
-environment, the env file or (on a Mac) the Keychain. An existing key is reported as already set up.
+`init --new --keychain` creates the wallet straight into the Keychain. `--new` creates a wallet only
+when the signer has no setup yet. Otherwise it writes nothing:
+
+- A wallet already stored as `AGENT_PRIVATE_KEY` in the file or, on a Mac, the Keychain: it reports
+  the address and exits 0. If the stored value is not a valid key, it says so and exits 1.
+- A key or another setup in the environment (`AGENT_PRIVATE_KEY`, `AGENT_KEYS`, `AGENT_WALLETS` or a
+  non-`local` `SIGNER_BACKEND`): it refuses and exits 1.
+- `AGENT_KEYS`, `AGENT_WALLETS` or a non-`local` `SIGNER_BACKEND` in the file, or `AGENT_KEYS` in the
+  Keychain: it refuses and exits 1.
+
+The stored key is the only copy of a new wallet's key: its owner should back it up.
 
 ### Settings file: `~/.config/opensouk/signer.env`
 

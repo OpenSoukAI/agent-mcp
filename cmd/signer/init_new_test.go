@@ -49,7 +49,7 @@ func TestRunInitNew_CreatesWallet(t *testing.T) {
 	}
 	want := "created a new wallet: " + testKeyAddr(t) + "\n" +
 		"stored AGENT_PRIVATE_KEY in " + path + "\n" +
-		"this is the only copy of the key: back it up, and keep only small amounts in this wallet\n" +
+		"this is the only copy of the key. The wallet's owner should back it up themselves; an agent must not open or print it. Keep only small amounts in this wallet\n" +
 		"restart your MCP client so the signer picks it up\n"
 	if out.String() != want {
 		t.Fatalf("stdout = %q", out)
@@ -295,6 +295,7 @@ func TestRunInitNew_ProcessEnvWins(t *testing.T) {
 		"AGENT_PRIVATE_KEY": {"AGENT_PRIVATE_KEY": "0x" + testKeyHex},
 		"AGENT_KEYS":        {"AGENT_KEYS": "7:0x" + testKeyHex},
 		"SIGNER_BACKEND":    {"SIGNER_BACKEND": "turnkey"},
+		"AGENT_WALLETS":     {"AGENT_WALLETS": "*:some-wallet"},
 	} {
 		d, out, errOut, path := newDeps(t)
 		d.newKey = func() (string, error) { t.Fatal("newKey called"); return "", nil }
@@ -302,7 +303,7 @@ func TestRunInitNew_ProcessEnvWins(t *testing.T) {
 		if code := runInit(context.Background(), []string{"--new"}, d); code != 1 {
 			t.Fatalf("%s: exit = %d", name, code)
 		}
-		want := "opensouk-signer init: " + name + " is set in this environment; nothing changed\n"
+		want := "opensouk-signer init: " + name + " is set in this environment; nothing changed. The signer may already have a wallet: ask the user, and do not unset it\n"
 		if errOut.String() != want || out.Len() != 0 {
 			t.Fatalf("%s: stderr = %q stdout = %q", name, errOut, out)
 		}
@@ -321,6 +322,7 @@ func TestRunInitNew_RefusesOtherSetups(t *testing.T) {
 	for name, body := range map[string]string{
 		"AGENT_KEYS":     "AGENT_KEYS=7:0x" + testKeyHex + "\n",
 		"SIGNER_BACKEND": "SIGNER_BACKEND=turnkey\n",
+		"AGENT_WALLETS":  "AGENT_WALLETS=*:some-wallet\n",
 	} {
 		d, out, errOut, path := newDeps(t)
 		d.newKey = func() (string, error) { t.Fatal("newKey called"); return "", nil }
