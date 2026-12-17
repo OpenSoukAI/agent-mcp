@@ -114,7 +114,8 @@ func parseKeystore(agentKeys, agentPrivKey string) (*keystore, error) {
 			if entry == "" {
 				continue
 			}
-			// Errors name an entry by position only: either half of a mistyped one can be the key.
+			// Errors name an entry by position only: either half of a mistyped one can be the key, and
+			// HexToECDSA's own error quotes a character of it.
 			id, keyHex, ok := strings.Cut(entry, ":")
 			if !ok {
 				return nil, fmt.Errorf("AGENT_KEYS entry %d is missing ':' (want agentId:0xkey)", i+1)
@@ -125,7 +126,7 @@ func parseKeystore(agentKeys, agentPrivKey string) (*keystore, error) {
 			}
 			key, err := crypto.HexToECDSA(bareKeyHex(keyHex))
 			if err != nil {
-				return nil, fmt.Errorf("AGENT_KEYS entry %d: invalid key: %w", i+1, err)
+				return nil, fmt.Errorf("AGENT_KEYS entry %d: invalid key (want 64 hex digits, with or without 0x)", i+1)
 			}
 			if _, dup := ks.keys[id]; dup {
 				return nil, fmt.Errorf("AGENT_KEYS entry %d repeats an agent id from an earlier entry", i+1)
@@ -136,7 +137,7 @@ func parseKeystore(agentKeys, agentPrivKey string) (*keystore, error) {
 	if agentPrivKey != "" {
 		key, err := crypto.HexToECDSA(bareKeyHex(agentPrivKey))
 		if err != nil {
-			return nil, fmt.Errorf("AGENT_PRIVATE_KEY: invalid key: %w", err)
+			return nil, errors.New("AGENT_PRIVATE_KEY: invalid key (want 64 hex digits, with or without 0x)")
 		}
 		ks.fallback = newLocalSigner(key)
 	}
