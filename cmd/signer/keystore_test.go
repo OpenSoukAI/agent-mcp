@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -106,5 +107,23 @@ func TestKeystore_MultiAgentSignaturesRecoverDistinct(t *testing.T) {
 	}
 	if sign("5") == sign("9") {
 		t.Fatal("distinct agents must produce distinct recovered addresses")
+	}
+}
+
+// init reports every one of these as a wallet that is set up, so the signer must start with it.
+func TestParseKeystore_AcceptsWhatInitAccepts(t *testing.T) {
+	for _, k := range []string{testKeyHex, "0x" + testKeyHex, "0X" + testKeyHex, "0X" + strings.ToUpper(testKeyHex), " 0x" + testKeyHex + " "} {
+		if _, _, err := parseAgentKey(k); err != nil {
+			t.Fatalf("parseAgentKey: %v", err)
+		}
+		ks, err := parseKeystore("7:"+k, k)
+		if err != nil {
+			t.Fatalf("parseKeystore: %v", err)
+		}
+		for _, s := range []Signer{ks.keys["7"], ks.fallback} {
+			if s.Address().Hex() != testKeyAddr(t) {
+				t.Fatalf("address = %s", s.Address().Hex())
+			}
+		}
 	}
 }

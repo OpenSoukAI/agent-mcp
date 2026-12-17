@@ -122,7 +122,7 @@ func parseKeystore(agentKeys, agentPrivKey string) (*keystore, error) {
 			if id == "" {
 				return nil, fmt.Errorf("AGENT_KEYS entry %q has empty agentId", entry)
 			}
-			key, err := crypto.HexToECDSA(strings.TrimPrefix(strings.TrimSpace(keyHex), "0x"))
+			key, err := crypto.HexToECDSA(bareKeyHex(keyHex))
 			if err != nil {
 				return nil, fmt.Errorf("AGENT_KEYS agent %s: invalid key: %w", id, err)
 			}
@@ -133,7 +133,7 @@ func parseKeystore(agentKeys, agentPrivKey string) (*keystore, error) {
 		}
 	}
 	if agentPrivKey != "" {
-		key, err := crypto.HexToECDSA(strings.TrimPrefix(agentPrivKey, "0x"))
+		key, err := crypto.HexToECDSA(bareKeyHex(agentPrivKey))
 		if err != nil {
 			return nil, fmt.Errorf("AGENT_PRIVATE_KEY: invalid key: %w", err)
 		}
@@ -143,6 +143,16 @@ func parseKeystore(agentKeys, agentPrivKey string) (*keystore, error) {
 		return nil, errors.New("no signing keys configured: set AGENT_KEYS or AGENT_PRIVATE_KEY in ~/.config/opensouk/signer.env, the macOS Keychain or the MCP client's config")
 	}
 	return ks, nil
+}
+
+// bareKeyHex strips what parseAgentKey also accepts around a key, so a key init reports as set up
+// also loads at boot.
+func bareKeyHex(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && strings.EqualFold(s[:2], "0x") {
+		s = s[2:]
+	}
+	return s
 }
 
 // KeyFor returns the signer for agentID: exact match first, then the fallback.
